@@ -126,9 +126,10 @@ struct DFlash2LayerWeights {
     Slice mlp_conv_proj;   // [1344, 5376] BF16
     Slice q_norm;          // [256] BF16
     Slice k_norm;          // [256] BF16
-    Q4Linear q_proj;       // [8192, 5376] Q4_0 de-interleaved
-    Q4Linear k_proj;       // [4096, 5376] Q4_0 de-interleaved
-    Q4Linear v_proj;       // [4096, 5376] Q4_0 de-interleaved
+    Q4Linear qkv_proj;     // [16384, 5376] Q4_0 contiguous (Q+K+V); q/k/v are zero-copy views!
+    Q4Linear q_proj;       // [8192, 5376] Q4_0 view into qkv_proj[0..8191]
+    Q4Linear k_proj;       // [4096, 5376] Q4_0 view into qkv_proj[8192..12287]
+    Q4Linear v_proj;       // [4096, 5376] Q4_0 view into qkv_proj[12288..16383]
     Q4Linear o_proj;       // [5376, 8192] Q4_0 de-interleaved
     Q4Linear gate_proj;    // [21504, 5376] Q4_0 de-interleaved
     Q4Linear up_proj;      // [21504, 5376] Q4_0 de-interleaved
@@ -475,9 +476,32 @@ struct Gemma4Weights {
                 ok &= alloc_df_bf16(pfx + "mlp_conv.kernel_projection.weight", (size_t)Gemma4Config::DF_CONV_PROJ * H * 2, DL.mlp_conv_proj);
                 ok &= alloc_df_bf16(pfx + "self_attn.q_norm.weight", (size_t)Gemma4Config::DF_HEAD_DIM * 2, DL.q_norm);
                 ok &= alloc_df_bf16(pfx + "self_attn.k_norm.weight", (size_t)Gemma4Config::DF_HEAD_DIM * 2, DL.k_norm);
-                ok &= add_q4(pfx + "self_attn.q_proj.weight", Gemma4Config::DF_Q_DIM, H, DL.q_proj);
-                ok &= add_q4(pfx + "self_attn.k_proj.weight", Gemma4Config::DF_KV_DIM, H, DL.k_proj);
-                ok &= add_q4(pfx + "self_attn.v_proj.weight", Gemma4Config::DF_KV_DIM, H, DL.v_proj);
+                {
+                    constexpr uint32_t QN = Gemma4Config::DF_Q_DIM, KN = Gemma4Config::DF_KV_DIM, TN = QN + 2u * KN;
+                    DL.qkv_proj.N = TN; DL.qkv_proj.K = H;
+                    DL.qkv_proj.w = arena.alloc((size_t)TN * (H >> 1));
+                    DL.qkv_proj.s = arena.alloc((size_t)TN * (H >> 5) * 2);
+                    auto sub_slice = [](const Slice& base, size_t byte_off, size_t bytes) -> Slice {
+                        Slice s = base;
+                        s.offset += byte_off;
+                        s.gpu_addr += byte_off;
+                        s.cpu_ptr = static_cast<uint8_t*>(base.cpu_ptr) + byte_off;
+                        s.size = bytes;
+                        return s;
+                    };
+                    auto bind_q4_view = [&](const std::string& tname, uint32_t row_off, uint32_t rows, Q4Linear& dst) -> bool {
+                        if (df_idx.tensors.find(tname) == df_idx.tensors.end()) return false;
+                        dst.N = rows; dst.K = H;
+                        size_t wb = (size_t)rows * (H >> 1), sb = (size_t)rows * (H >> 5) * 2;
+                        dst.w = sub_slice(DL.qkv_proj.w, (size_t)row_off * (H >> 1), wb);
+                        dst.s = sub_slice(DL.qkv_proj.s, (size_t)row_off * (H >> 5) * 2, sb);
+                        qjobs.push_back(Q4Job{tname, rows, H, &dst});
+                        return true;
+                    };
+                    ok &= bind_q4_view(pfx + "self_attn.q_proj.weight", 0u, QN, DL.q_proj);
+                    ok &= bind_q4_view(pfx + "self_attn.k_proj.weight", QN, KN, DL.k_proj);
+                    ok &= bind_q4_view(pfx + "self_attn.v_proj.weight", QN + KN, KN, DL.v_proj);
+                }
                 ok &= add_q4(pfx + "self_attn.o_proj.weight", H, Gemma4Config::DF_Q_DIM, DL.o_proj);
                 ok &= add_q4(pfx + "mlp.gate_proj.weight", Gemma4Config::DF_INTER, H, DL.gate_proj);
                 ok &= add_q4(pfx + "mlp.up_proj.weight", Gemma4Config::DF_INTER, H, DL.up_proj);

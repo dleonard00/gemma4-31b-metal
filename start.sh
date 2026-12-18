@@ -9,8 +9,17 @@ cd "$DIR"
 HOST="${GEMMA4_HOST:-${HOST:-0.0.0.0}}"
 PORT="${GEMMA4_PORT:-${PORT:-8113}}"
 MAX_CTX="${GEMMA4_MAX_CTX:-${MAX_CTX:-32768}}"
-MODEL_DIR="${GEMMA4_MODEL_DIR:-${MODEL_DIR:-$HOME/models/mlx-community/gemma-4-31b-it-8bit}}"
-DFLASH_DIR="${GEMMA4_DFLASH_DIR:-${DRAFT_DIR:-$HOME/models/RedHatAI/gemma-4-31B-it-speculator.dflash2}}"
+if [[ -n "${GEMMA4_MODEL_DIR:-}" ]]; then MODEL_DIR="$GEMMA4_MODEL_DIR"
+elif [[ -n "${MODEL_DIR:-}" ]]; then MODEL_DIR="$MODEL_DIR"
+elif [[ -d "/Users/Shared/ai/models/mlx-serve/mlx-community/gemma-4-31b-it-8bit" ]]; then MODEL_DIR="/Users/Shared/ai/models/mlx-serve/mlx-community/gemma-4-31b-it-8bit"
+elif [[ -d "$HOME/apps/ai/models/mlx-community/gemma-4-31b-it-8bit" ]]; then MODEL_DIR="$HOME/apps/ai/models/mlx-community/gemma-4-31b-it-8bit"
+else MODEL_DIR="$HOME/models/mlx-community/gemma-4-31b-it-8bit"; fi
+
+if [[ -n "${GEMMA4_DFLASH_DIR:-}" ]]; then DFLASH_DIR="$GEMMA4_DFLASH_DIR"
+elif [[ -n "${DRAFT_DIR:-}" ]]; then DFLASH_DIR="$DRAFT_DIR"
+elif [[ -d "/Users/Shared/ai/models/RedHatAI/gemma-4-31B-it-speculator.dflash2" ]]; then DFLASH_DIR="/Users/Shared/ai/models/RedHatAI/gemma-4-31B-it-speculator.dflash2"
+elif [[ -d "$HOME/apps/ai/models/RedHatAI/gemma-4-31B-it-speculator.dflash2" ]]; then DFLASH_DIR="$HOME/apps/ai/models/RedHatAI/gemma-4-31B-it-speculator.dflash2"
+else DFLASH_DIR="$HOME/models/RedHatAI/gemma-4-31B-it-speculator.dflash2"; fi
 PYTHON_BIN="${GEMMA4_PYTHON:-${DIR}/.venv/bin/python}"
 LOG_DIR="$DIR/logs"
 mkdir -p "$LOG_DIR"
@@ -28,6 +37,8 @@ fi
 
 export GEMMA4_DF_TAU="${GEMMA4_DF_TAU:-0.0}"
 export GEMMA4_MAX_TREE_BR="${GEMMA4_MAX_TREE_BR:-$DEF_TREE_BR}"
+export GEMMA4_DRAFT_MODE="${GEMMA4_DRAFT_MODE:-auto}"
+export GEMMA4_SOLOSPEC_DIR="${GEMMA4_SOLOSPEC_DIR:-}"
 
 usage() {
   cat <<EOF
@@ -54,7 +65,8 @@ ensure_env() {
   fi
   if [[ ! -f "$DIR/build/libgemma4_metal.dylib" ]]; then
     echo "Building libgemma4_metal.dylib..."
-    make -j4 metallib && make -j4 dylib
+    if xcrun --find metal >/dev/null 2>&1; then make -j4 metallib; fi
+    make -j4 dylib
   fi
 }
 
@@ -66,6 +78,8 @@ cmd_run() {
     --host "$HOST" --port "$PORT" \
     --model-dir "$MODEL_DIR" \
     --dflash-dir "$DFLASH_DIR" \
+    --solospec-dir "$GEMMA4_SOLOSPEC_DIR" \
+    --draft-mode "$GEMMA4_DRAFT_MODE" \
     --max-ctx "$MAX_CTX" "$@"
 }
 
@@ -76,6 +90,8 @@ cmd_start() {
     --host "$HOST" --port "$PORT" \
     --model-dir "$MODEL_DIR" \
     --dflash-dir "$DFLASH_DIR" \
+    --solospec-dir "$GEMMA4_SOLOSPEC_DIR" \
+    --draft-mode "$GEMMA4_DRAFT_MODE" \
     --max-ctx "$MAX_CTX" "$@" \
     </dev/null >>"$LOG_FILE" 2>&1 &
   echo $! >"$PID_FILE"

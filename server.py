@@ -31,11 +31,11 @@ TOK_NEWLINE = 107        # "\n"
 
 class Gemma4MetalLib:
     def __init__(self, dylib_path: str, model_dir: str, metallib_path: str,
-                 dflash_dir: str = "", max_ctx: int = 32768):
+                 dflash_dir: str = "", solospec_dir: str = "", max_ctx: int = 32768):
         self.lib = ctypes.CDLL(dylib_path)
 
-        self.lib.gemma4_create.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]
-        self.lib.gemma4_create.restype = ctypes.c_void_p
+        self.lib.gemma4_create_v2.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]
+        self.lib.gemma4_create_v2.restype = ctypes.c_void_p
 
         self.lib.gemma4_destroy.argtypes = [ctypes.c_void_p]
         self.lib.gemma4_destroy.restype = None
@@ -74,10 +74,11 @@ class Gemma4MetalLib:
         ]
         self.lib.gemma4_get_dflash_stats.restype = None
 
-        self.handle = self.lib.gemma4_create(
+        self.handle = self.lib.gemma4_create_v2(
             model_dir.encode("utf-8"),
             metallib_path.encode("utf-8"),
             dflash_dir.encode("utf-8"),
+            solospec_dir.encode("utf-8"),
             ctypes.c_uint32(max_ctx),
         )
         if not self.handle:
@@ -200,7 +201,7 @@ class Scheduler:
 
     def _run_loop(self):
         active: Dict[int, ActiveReq] = {}
-        out_c1 = (ctypes.c_int32 * 8)()
+        out_c1 = (ctypes.c_int32 * 32)()
         cnt_c1 = ctypes.c_int32(0)
         slot_arr = (ctypes.c_int32 * self.MAX_SLOTS)()
         out_batch = (ctypes.c_int32 * (self.MAX_SLOTS * 8))()
@@ -298,13 +299,13 @@ class Gemma4ThinkDecoder:
 
 
 def create_app(model_dir: str, dylib_path: str, metallib_path: str,
-               dflash_dir: str, max_ctx: int, model_name: str) -> FastAPI:
+               dflash_dir: str, solospec_dir: str, max_ctx: int, model_name: str) -> FastAPI:
     state: Dict[str, Any] = {}
 
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI):
         tok = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=True)
-        eng = Gemma4MetalLib(dylib_path, model_dir, metallib_path, dflash_dir=dflash_dir, max_ctx=max_ctx)
+        eng = Gemma4MetalLib(dylib_path, model_dir, metallib_path, dflash_dir=dflash_dir, solospec_dir=solospec_dir, max_ctx=max_ctx)
         sched = Scheduler(eng, model_name)
         state["tok"] = tok
         state["eng"] = eng
@@ -570,6 +571,8 @@ def main():
     p.add_argument("--port", type=int, default=int(os.environ.get("GEMMA4_PORT", os.environ.get("PORT", "8113"))), help="Bind port (default: 8113, env: PORT or GEMMA4_PORT)")
     p.add_argument("--model-dir", default=default_model_dir, help="Path to target model weights (env: MODEL_DIR or GEMMA4_MODEL_DIR)")
     p.add_argument("--dflash-dir", default=default_dflash_dir, help="Path to DFlash2 drafter weights; empty string disables DFlash2 (env: DRAFT_DIR or GEMMA4_DFLASH_DIR)")
+    p.add_argument("--solospec-dir", default=os.environ.get("GEMMA4_SOLOSPEC_DIR", ""), help="Path to SoloSpec LoRA + LiteTree weights once published by NVIDIA (env: GEMMA4_SOLOSPEC_DIR)")
+    p.add_argument("--draft-mode", choices=["auto", "dflash2", "solospec", "none"], default=os.environ.get("GEMMA4_DRAFT_MODE", "auto"), help="Speculative drafting mode (default: auto; env: GEMMA4_DRAFT_MODE)")
     p.add_argument("--max-ctx", type=int, default=int(os.environ.get("GEMMA4_MAX_CTX", os.environ.get("MAX_CTX", "32768"))), help="Max context length per slot (default: 32768, env: MAX_CTX or GEMMA4_MAX_CTX)")
     p.add_argument("--model-name", default=os.environ.get("GEMMA4_MODEL_NAME", "gemma-4-31b-it-metal"), help="Reported OpenAI/Anthropic model ID (default: gemma-4-31b-it-metal)")
     args = p.parse_args()
@@ -578,11 +581,16 @@ def main():
     mlib = here / "build" / "gemma4.metallib"
     metal_src = here / "metal" / "kernels_gemma4.metal"
     shader_path = str(mlib) if mlib.exists() else str(metal_src)
+    os.environ["GEMMA4_DRAFT_MODE"] = args.draft_mode
+    if args.solospec_dir:
+        os.environ["GEMMA4_SOLOSPEC_DIR"] = args.solospec_dir
+    dflash_arg = "" if args.draft_mode == "none" else args.dflash_dir
     app = create_app(
         model_dir=args.model_dir,
         dylib_path=str(here / "build" / "libgemma4_metal.dylib"),
         metallib_path=shader_path,
-        dflash_dir=args.dflash_dir,
+        dflash_dir=dflash_arg,
+        solospec_dir=args.solospec_dir,
         max_ctx=args.max_ctx,
         model_name=args.model_name,
     )

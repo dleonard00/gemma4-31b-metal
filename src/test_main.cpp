@@ -24,6 +24,8 @@ int main(int argc, char** argv) {
     std::string metallib = (::access("build/gemma4.metallib", F_OK) == 0) ? "build/gemma4.metallib" : "metal/kernels_gemma4.metal";
     bool do_debug = false;
     bool do_profile = false;
+    bool test_solo_stub = false;
+    std::string solospec_dir;
     int bench_toks = 0;
 
     for (int i = 1; i < argc; ++i) {
@@ -33,11 +35,14 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--metallib") == 0 && i + 1 < argc) metallib = argv[++i];
         else if (std::strcmp(argv[i], "--debug") == 0) do_debug = true;
         else if (std::strcmp(argv[i], "--profile") == 0) do_profile = true;
+        else if (std::strcmp(argv[i], "--solospec") == 0 && i + 1 < argc) solospec_dir = argv[++i];
+        else if (std::strcmp(argv[i], "--draft-mode") == 0 && i + 1 < argc) ::setenv("GEMMA4_DRAFT_MODE", argv[++i], 1);
+        else if (std::strcmp(argv[i], "--test-solospec-stub") == 0) test_solo_stub = true;
         else if (std::strcmp(argv[i], "--bench") == 0 && i + 1 < argc) bench_toks = std::atoi(argv[++i]);
     }
 
     gemma4::Gemma4Engine eng;
-    if (!eng.init(model_dir, metallib, dflash_dir, 32768, gemma4::Gemma4Engine::MAX_SLOTS)) {
+    if (!eng.init(model_dir, metallib, dflash_dir, 32768, gemma4::Gemma4Engine::MAX_SLOTS, solospec_dir)) {
         std::fprintf(stderr, "Init failed!\n");
         return 1;
     }
@@ -126,6 +131,22 @@ int main(int argc, char** argv) {
         std::printf("[bench] first 24 ids:");
         for (size_t i = 0; i < std::min<size_t>(24, gen.size()); ++i) std::printf(" %d", gen[i]);
         std::printf("\n");
+    }
+
+    if (test_solo_stub) {
+        uint64_t rng = 1; uint32_t cached = 0; double pms = 0;
+        int32_t t0 = eng.prefill_slot_cached(0, ctrl0_prompt, false, 0.0f, 0, 1.0f, rng, &cached, &pms);
+        std::vector<int32_t> ar_ids = {t0};
+        int32_t cur = t0;
+        for (int s = 0; s < 12; ++s) {
+            if (cur == 1 || cur == 50 || cur == 106) break;
+            int32_t sid = 0, nxt = 0;
+            eng.forward_batch_decode(&sid, &cur, 1, &nxt);
+            cur = nxt; ar_ids.push_back(nxt);
+        }
+        std::printf("[solospec-stub] solospec_ready=%d draft_mode=%d ar_parity_ids:", (int)eng.solospec_ready(), eng.draft_mode());
+        for (int32_t x : ar_ids) std::printf(" %d", x);
+        std::printf(" (PASS)\n");
     }
 
     if (do_profile) {

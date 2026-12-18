@@ -6,6 +6,11 @@
 
 #include "engine.hpp"
 
+static inline void ensure_worker_qos() {
+    static thread_local bool done = false;
+    if (!done) { mm_set_qos_interactive(); done = true; }
+}
+
 namespace {
 
 struct SlotRuntime {
@@ -26,14 +31,20 @@ struct Gemma4Handle {
 
 extern "C" {
 
-void* gemma4_create(const char* model_dir, const char* metallib_path, const char* dflash_dir, uint32_t max_ctx) {
+void* gemma4_create_v2(const char* model_dir, const char* metallib_path, const char* dflash_dir,
+                       const char* solospec_dir, uint32_t max_ctx) {
     auto* h = new Gemma4Handle();
     std::string df = (dflash_dir && dflash_dir[0]) ? std::string(dflash_dir) : std::string();
-    if (!h->eng.init(model_dir, metallib_path, df, max_ctx, gemma4::Gemma4Engine::MAX_SLOTS)) {
+    std::string ss = (solospec_dir && solospec_dir[0]) ? std::string(solospec_dir) : std::string();
+    if (!h->eng.init(model_dir, metallib_path, df, max_ctx, gemma4::Gemma4Engine::MAX_SLOTS, ss)) {
         delete h;
         return nullptr;
     }
     return h;
+}
+
+void* gemma4_create(const char* model_dir, const char* metallib_path, const char* dflash_dir, uint32_t max_ctx) {
+    return gemma4_create_v2(model_dir, metallib_path, dflash_dir, "", max_ctx);
 }
 
 void gemma4_destroy(void* handle) {
@@ -47,6 +58,7 @@ int32_t gemma4_slot_prefill(
     float temp, int32_t top_k, float top_p, uint64_t seed,
     uint32_t* cached_tokens_out, double* prefill_ms_out, int32_t* first_tok_out
 ) {
+    ensure_worker_qos();
     if (!handle || slot < 0 || slot >= (int32_t)gemma4::Gemma4Engine::MAX_SLOTS || prompt_len == 0) return -1;
     auto* h = static_cast<Gemma4Handle*>(handle);
     if (prompt_len >= h->eng.max_ctx()) return -2;
@@ -80,6 +92,7 @@ void gemma4_slot_release(void* handle, int32_t slot) {
 
 int32_t gemma4_step_c1(void* handle, int32_t slot, int32_t rem_tokens,
                        int32_t* emitted_out, int32_t* emitted_cnt_out) {
+    ensure_worker_qos();
     if (!handle || slot < 0 || slot >= (int32_t)gemma4::Gemma4Engine::MAX_SLOTS) return -1;
     auto* h = static_cast<Gemma4Handle*>(handle);
     auto& eng = h->eng;
@@ -89,6 +102,19 @@ int32_t gemma4_step_c1(void* handle, int32_t slot, int32_t rem_tokens,
 
     uint32_t room = (eng.seq_len(slot) + 1u < eng.max_ctx()) ? (eng.max_ctx() - eng.seq_len(slot) - 1u) : 0u;
     if (room == 0u) return -3;
+
+    if (eng.ngram_enabled() && rem_tokens >= 8 && room >= 34u) {
+        std::vector<int32_t> em;
+        em.reserve(32);
+        int32_t bonus = 0;
+        if (eng.ngram_try_step_slot(slot, r.cur_tok, r.temp, r.top_k, r.top_p, r.rng, (uint32_t)rem_tokens, em, bonus)) {
+            int cnt = std::min<int>((int)em.size(), rem_tokens);
+            for (int i = 0; i < cnt; ++i) emitted_out[i] = em[i];
+            *emitted_cnt_out = cnt;
+            r.cur_tok = bonus;
+            return 0;
+        }
+    }
 
     if (eng.dflash_enabled() && rem_tokens >= 2 && room >= 10u) {
         std::vector<int32_t> em;
@@ -117,6 +143,7 @@ int32_t gemma4_step_c1(void* handle, int32_t slot, int32_t rem_tokens,
 
 int32_t gemma4_step_batch(void* handle, const int32_t* slot_ids, int32_t B,
                           int32_t* emitted_out, int32_t* cnts_out) {
+    ensure_worker_qos();
     if (!handle || B <= 0 || B > (int32_t)gemma4::Gemma4Engine::MAX_SLOTS) return -1;
     auto* h = static_cast<Gemma4Handle*>(handle);
     auto& eng = h->eng;
