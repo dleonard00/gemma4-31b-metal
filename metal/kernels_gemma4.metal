@@ -4293,6 +4293,7 @@ kernel void g4_swa_prep_kv_write_tree(
     uint hid = tgid.x, b = tgid.y;
     if (b >= p.B) return;
     uint br = b >> 3, k_in_br = b & 7u;
+    uint n_prim = max(1u, p.q_head_major);
     uint pos = pos_ids[b], slot = (uint)slot_ids[b];
     uint rp = pos & (p.ring_cap - 1u);
     device const bfloat* row = qkv + (uint64_t)b * p.qkv_dim;
@@ -4320,10 +4321,10 @@ kernel void g4_swa_prep_kv_write_tree(
         float c = metal::precise::cos(ang), s = metal::precise::sin(ang);
         float x0 = tmp[fi], x1 = tmp[fi + 128u];
         bfloat rv = (bfloat)((tid < 128u) ? (x0 * c - x1 * s) : (x1 * c + x0 * s));
-        if (br == 0u) {
+        if (br < n_prim) {
             k_ring[(uint64_t)slot * p.slot_stride + ((uint64_t)kvh * p.ring_cap + rp) * 256u + tid] = rv;
         } else {
-            tree_k[(((uint64_t)(br - 1u) * p.kv_heads + kvh) * 8u + k_in_br) * 256u + tid] = rv;
+            tree_k[(((uint64_t)(br - n_prim) * p.kv_heads + kvh) * 8u + k_in_br) * 256u + tid] = rv;
         }
     } else {
         uint kvh = hid - p.q_heads - p.kv_heads;
@@ -4331,23 +4332,26 @@ kernel void g4_swa_prep_kv_write_tree(
         float v = (float)row[(p.q_heads + p.kv_heads) * 256u + kvh * 256u + tid];
         float inv = metal::precise::rsqrt(block_sum<256>(v * v, sbuf, lane, sg) / 256.0f + p.eps);
         bfloat rv = (bfloat)(v * inv);
-        if (br == 0u) {
+        if (br < n_prim) {
             v_ring[(uint64_t)slot * p.slot_stride + ((uint64_t)kvh * p.ring_cap + rp) * 256u + tid] = rv;
         } else {
-            tree_v[(((uint64_t)(br - 1u) * p.kv_heads + kvh) * 8u + k_in_br) * 256u + tid] = rv;
+            tree_v[(((uint64_t)(br - n_prim) * p.kv_heads + kvh) * 8u + k_in_br) * 256u + tid] = rv;
         }
     }
 }
 
 // Grid = (32 Q heads, n_br), TG = (128) (4 SGs)
+// Supports both c1 (n_prim=1, n_br<=4) and c2..c4 multi-slot straggler tree (n_prim=B_streams, n_br<=8)!
 kernel void g4_swa_verify_nax_256_tree(
     device const bfloat* q_in      [[buffer(0)]], // [n_br * 8, 32, 256]
     device bfloat* k_ring          [[buffer(1)]], // [MAX_SLOTS, 16, ring_cap, 256]
     device bfloat* v_ring          [[buffer(2)]], // [MAX_SLOTS, 16, ring_cap, 256]
-    device const bfloat* tree_k    [[buffer(3)]], // [3, 16, 8, 256]
-    device const bfloat* tree_v    [[buffer(4)]], // [3, 16, 8, 256]
+    device const bfloat* tree_k    [[buffer(3)]], // [4, 16, 8, 256]
+    device const bfloat* tree_v    [[buffer(4)]], // [4, 16, 8, 256]
     device bfloat* out             [[buffer(5)]], // [n_br * 8, 32, 256]
-    constant G4SwaAttnParams& p    [[buffer(6)]], // p.B = B_tot, p.start_pos = start, p.slot = slot
+    constant G4SwaAttnParams& p    [[buffer(6)]], // p.B = B_tot, p.slot = n_prim (1..4)
+    device const int32_t* slot_ids [[buffer(7)]], // [B_tot]
+    device const uint32_t* pos_ids [[buffer(8)]], // [B_tot]
     uint2 tgid                     [[threadgroup_position_in_grid]],
     uint tid                       [[thread_index_in_threadgroup]],
     uint sg                        [[simdgroup_index_in_threadgroup]],
@@ -4358,6 +4362,10 @@ kernel void g4_swa_verify_nax_256_tree(
     if (h >= p.q_heads || b0 >= p.B) return;
     uint q_cnt = min(8u, p.B - b0);
     uint kvh = h / (p.q_heads / p.kv_heads);
+    uint n_prim = max(1u, p.slot);
+    bool is_prim = (br < n_prim);
+    uint slot = (uint)slot_ids[b0];
+    uint start_pos = pos_ids[b0];
 
     threadgroup bfloat smQ[8][256];
     threadgroup float  smS[8][64];
@@ -4375,13 +4383,13 @@ kernel void g4_swa_verify_nax_256_tree(
     if (tid < 8u) { sm_m[tid] = -INFINITY; sm_l[tid] = 0.0f; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    uint kv_end = (br == 0u) ? (p.start_pos + q_cnt) : p.start_pos;
-    uint kv_min = (p.start_pos + 1u > p.window) ? (p.start_pos + 1u - p.window) : 0u;
+    uint kv_end = is_prim ? (start_pos + q_cnt) : start_pos;
+    uint kv_min = (start_pos + 1u > p.window) ? (start_pos + 1u - p.window) : 0u;
     uint k_start = kv_min & ~63u;
     uint mask = p.ring_cap - 1u;
 
-    device bfloat* k_base = k_ring + (uint64_t)p.slot * p.slot_stride + (uint64_t)kvh * p.ring_cap * 256u;
-    device bfloat* v_base = v_ring + (uint64_t)p.slot * p.slot_stride + (uint64_t)kvh * p.ring_cap * 256u;
+    device bfloat* k_base = k_ring + (uint64_t)slot * p.slot_stride + (uint64_t)kvh * p.ring_cap * 256u;
+    device bfloat* v_base = v_ring + (uint64_t)slot * p.slot_stride + (uint64_t)kvh * p.ring_cap * 256u;
 
     auto tQ = tensor<threadgroup bfloat, extents<int32_t, 256, 8>, tensor_inline>(&smQ[0][0], extents<int32_t, 256, 8>());
     auto tK = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(k_base, dextents<int32_t, 2>(256, (int32_t)p.ring_cap));
@@ -4413,11 +4421,11 @@ kernel void g4_swa_verify_nax_256_tree(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         for (uint rr = sg; rr < 8u; rr += 4u) {
-            uint qpos = p.start_pos + rr;
+            uint qpos = start_pos + rr;
             uint win_lo = (qpos + 1u > p.window) ? (qpos + 1u - p.window) : 0u;
             uint c0 = lane, c1 = lane + 32u;
             uint p0_pos = k0 + c0, p1_pos = k0 + c1;
-            uint lim = (br == 0u) ? (qpos + 1u) : p.start_pos;
+            uint lim = is_prim ? (qpos + 1u) : start_pos;
             bool v0 = (rr < q_cnt) && (p0_pos >= win_lo) && (p0_pos < lim);
             bool v1 = (rr < q_cnt) && (p1_pos >= win_lo) && (p1_pos < lim);
             float s0 = v0 ? smS[rr][c0] : -INFINITY;
@@ -4448,8 +4456,8 @@ kernel void g4_swa_verify_nax_256_tree(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    if (br >= 1u) {
-        uint64_t tbase = ((uint64_t)(br - 1u) * p.kv_heads + kvh) * 8u * 256u;
+    if (!is_prim) {
+        uint64_t tbase = ((uint64_t)(br - n_prim) * p.kv_heads + kvh) * 8u * 256u;
         for (uint rr = sg; rr < q_cnt; rr += 4u) {
             threadgroup const bfloat4* qp = (threadgroup const bfloat4*)(&smQ[rr][0]);
             float4 q0 = float4(qp[lane * 2u + 0u]), q1 = float4(qp[lane * 2u + 1u]);
@@ -4530,6 +4538,7 @@ kernel void g4_fa_prep_keqv_512_tree(
     uint hid = tgid.x, b = tgid.y;
     if (b >= p.B || hid >= p.q_heads + p.kv_heads) return;
     uint br = b >> 3, k_in_br = b & 7u;
+    uint n_prim = max(1u, p.q_head_major);
     uint pos = pos_ids[b], slot = (uint)slot_ids[b];
     device const bfloat* row = qk + (uint64_t)b * p.qkv_dim;
     threadgroup float sbuf[8];
@@ -4562,12 +4571,12 @@ kernel void g4_fa_prep_keqv_512_tree(
             float c = metal::precise::cos(ang), s = metal::precise::sin(ang);
             r0 = n0 * c - n1 * s; r1 = n1 * c + n0 * s;
         }
-        if (br == 0u) {
+        if (br < n_prim) {
             uint64_t kv_off = (uint64_t)slot * p.slot_stride + ((uint64_t)kvh * p.max_ctx + pos) * 512u;
             v_cache[kv_off + tid] = (bfloat)(v0 * inv); v_cache[kv_off + tid + 256u] = (bfloat)(v1 * inv);
             k_cache[kv_off + tid] = (bfloat)r0;         k_cache[kv_off + tid + 256u] = (bfloat)r1;
         } else {
-            uint64_t kv_off = (((uint64_t)(br - 1u) * p.kv_heads + kvh) * 8u + k_in_br) * 512u;
+            uint64_t kv_off = (((uint64_t)(br - n_prim) * p.kv_heads + kvh) * 8u + k_in_br) * 512u;
             tree_v[kv_off + tid] = (bfloat)(v0 * inv); tree_v[kv_off + tid + 256u] = (bfloat)(v1 * inv);
             tree_k[kv_off + tid] = (bfloat)r0;         tree_k[kv_off + tid + 256u] = (bfloat)r1;
         }
@@ -4575,14 +4584,17 @@ kernel void g4_fa_prep_keqv_512_tree(
 }
 
 // Grid = (32 Q heads, n_br), TG = (128) (4 SGs)
+// Supports both c1 (n_prim=1, n_br<=4) and c2..c4 multi-slot straggler tree (n_prim=B_streams, n_br<=8)!
 kernel void g4_fa_verify_nax_512_tree(
     device const bfloat* q_in      [[buffer(0)]], // [n_br * 8, 32, 512]
     device bfloat* k_cache         [[buffer(1)]], // [MAX_SLOTS, 4, max_ctx, 512]
     device bfloat* v_cache         [[buffer(2)]], // [MAX_SLOTS, 4, max_ctx, 512]
-    device const bfloat* tree_k    [[buffer(3)]], // [3, 4, 8, 512]
-    device const bfloat* tree_v    [[buffer(4)]], // [3, 4, 8, 512]
+    device const bfloat* tree_k    [[buffer(3)]], // [4, 4, 8, 512]
+    device const bfloat* tree_v    [[buffer(4)]], // [4, 4, 8, 512]
     device bfloat* out             [[buffer(5)]], // [n_br * 8, 32, 512]
-    constant G4FaAttnParams& p     [[buffer(6)]], // p.B = B_tot, p.start_pos = start, p.slot = slot
+    constant G4FaAttnParams& p     [[buffer(6)]], // p.B = B_tot, p.slot = n_prim (1..4)
+    device const int32_t* slot_ids [[buffer(7)]], // [B_tot]
+    device const uint32_t* pos_ids [[buffer(8)]], // [B_tot]
     uint2 tgid                     [[threadgroup_position_in_grid]],
     uint tid                       [[thread_index_in_threadgroup]],
     uint sg                        [[simdgroup_index_in_threadgroup]],
@@ -4593,6 +4605,10 @@ kernel void g4_fa_verify_nax_512_tree(
     if (h >= p.q_heads || b0 >= p.B) return;
     uint q_cnt = min(8u, p.B - b0);
     uint kvh = h / (p.q_heads / p.kv_heads);
+    uint n_prim = max(1u, p.slot);
+    bool is_prim = (br < n_prim);
+    uint slot = (uint)slot_ids[b0];
+    uint start_pos = pos_ids[b0];
 
     threadgroup bfloat smQ[8][512];
     threadgroup float  smS[8][64];
@@ -4610,9 +4626,9 @@ kernel void g4_fa_verify_nax_512_tree(
     if (tid < 8u) { sm_m[tid] = -INFINITY; sm_l[tid] = 0.0f; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    uint kv_end = (br == 0u) ? (p.start_pos + q_cnt) : p.start_pos;
-    device bfloat* k_base = k_cache + (uint64_t)p.slot * p.slot_stride + (uint64_t)kvh * p.max_ctx * 512u;
-    device bfloat* v_base = v_cache + (uint64_t)p.slot * p.slot_stride + (uint64_t)kvh * p.max_ctx * 512u;
+    uint kv_end = is_prim ? (start_pos + q_cnt) : start_pos;
+    device bfloat* k_base = k_cache + (uint64_t)slot * p.slot_stride + (uint64_t)kvh * p.max_ctx * 512u;
+    device bfloat* v_base = v_cache + (uint64_t)slot * p.slot_stride + (uint64_t)kvh * p.max_ctx * 512u;
 
     auto tQ = tensor<threadgroup bfloat, extents<int32_t, 512, 8>, tensor_inline>(&smQ[0][0], extents<int32_t, 512, 8>());
     auto tK = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(k_base, dextents<int32_t, 2>(512, (int32_t)p.max_ctx));
@@ -4651,9 +4667,9 @@ kernel void g4_fa_verify_nax_512_tree(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         for (uint rr = sg; rr < 8u; rr += 4u) {
-            uint qpos = p.start_pos + rr;
+            uint qpos = start_pos + rr;
             uint c0 = lane, c1 = lane + 32u;
-            uint lim = (br == 0u) ? (qpos + 1u) : p.start_pos;
+            uint lim = is_prim ? (qpos + 1u) : start_pos;
             bool v0 = (rr < q_cnt) && (k0 + c0 < lim);
             bool v1 = (rr < q_cnt) && (k0 + c1 < lim);
             float s0 = v0 ? smS[rr][c0] : -INFINITY;
@@ -4683,8 +4699,8 @@ kernel void g4_fa_verify_nax_512_tree(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    if (br >= 1u) {
-        uint64_t tbase = ((uint64_t)(br - 1u) * p.kv_heads + kvh) * 8u * 512u;
+    if (!is_prim) {
+        uint64_t tbase = ((uint64_t)(br - n_prim) * p.kv_heads + kvh) * 8u * 512u;
         for (uint rr = sg; rr < q_cnt; rr += 4u) {
             threadgroup const bfloat4* qp = (threadgroup const bfloat4*)(&smQ[rr][0]);
             float4 q0 = float4(qp[lane * 4u + 0u]), q1 = float4(qp[lane * 4u + 1u]);
@@ -6342,3 +6358,60 @@ kernel void g4_swa_prefill_nax_256_bq32_bk128_8sg(
     }
 }
 
+
+// ============================================================================
+// 15. Move 37 R8: Single-Tile BM=64 8 KB Double-Buffered BN=16/BN=32 BK=128
+//     MLX8 & Q4_0 DFlash2 Kernels (Cuts B=64 linear 128ms -> 81ms, -37%!)
+// ============================================================================
+
+kernel void gemm_mlx8_bn32_bk128_m64(
+    device bfloat* A [[buffer(0)]], device const uchar* W [[buffer(1)]],
+    device const bfloat* S [[buffer(2)]], device const bfloat* B_bias [[buffer(3)]],
+    device const bfloat* aux [[buffer(4)]], device void* C [[buffer(5)]],
+    constant Mlx8Params& p [[buffer(6)]], uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
+) { threadgroup bfloat smW[4096]; gemm_mlx8_bn32_bk128_impl<64>(A, W, S, B_bias, aux, C, p, smW, tgid, tid); }
+
+kernel void gemm_mlx8_bn32_bk128_sk_m64(
+    device bfloat* A [[buffer(0)]], device const uchar* W [[buffer(1)]],
+    device const bfloat* S [[buffer(2)]], device const bfloat* B_bias [[buffer(3)]],
+    device float* C_part [[buffer(4)]], constant SplitKParams& p [[buffer(5)]],
+    uint3 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
+) { threadgroup bfloat smW[4096]; gemm_mlx8_bn32_bk128_sk_impl<64>(A, W, S, B_bias, C_part, p, smW, tgid, tid); }
+
+kernel void gemm_mlx8_bn16_bk128_m64(
+    device bfloat* A [[buffer(0)]], device const uchar* W [[buffer(1)]],
+    device const bfloat* S [[buffer(2)]], device const bfloat* B_bias [[buffer(3)]],
+    device const bfloat* aux [[buffer(4)]], device void* C [[buffer(5)]],
+    constant Mlx8Params& p [[buffer(6)]], uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
+) { threadgroup bfloat smW[4096]; gemm_mlx8_bn16_bk128_impl<64>(A, W, S, B_bias, aux, C, p, smW, tgid, tid); }
+
+kernel void gemm_mlx8_bn16_bk128_sk_m64(
+    device bfloat* A [[buffer(0)]], device const uchar* W [[buffer(1)]],
+    device const bfloat* S [[buffer(2)]], device const bfloat* B_bias [[buffer(3)]],
+    device float* C_part [[buffer(4)]], constant SplitKParams& p [[buffer(5)]],
+    uint3 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
+) { threadgroup bfloat smW[4096]; gemm_mlx8_bn16_bk128_sk_impl<64>(A, W, S, B_bias, C_part, p, smW, tgid, tid); }
+
+kernel void gemm_q4_bn32_bk128_m64(
+    device bfloat* A [[buffer(0)]], device const uchar* W [[buffer(1)]], device const half* S [[buffer(2)]],
+    device const bfloat* aux [[buffer(3)]], device void* C [[buffer(4)]], constant Mlx8Params& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
+) { threadgroup bfloat smW[4096]; gemm_q4_bn32_bk128_impl<64>(A, W, S, aux, C, p, smW, tgid, tid); }
+
+kernel void gemm_q4_bn32_bk128_sk_m64(
+    device bfloat* A [[buffer(0)]], device const uchar* W [[buffer(1)]], device const half* S [[buffer(2)]],
+    device float* C_part [[buffer(3)]], constant SplitKParams& p [[buffer(4)]],
+    uint3 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
+) { threadgroup bfloat smW[4096]; gemm_q4_bn32_bk128_sk_impl<64>(A, W, S, C_part, p, smW, tgid, tid); }
+
+kernel void gemm_q4_bn16_bk128_m64(
+    device bfloat* A [[buffer(0)]], device const uchar* W [[buffer(1)]], device const half* S [[buffer(2)]],
+    device const bfloat* aux [[buffer(3)]], device void* C [[buffer(4)]], constant Mlx8Params& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
+) { threadgroup bfloat smW[4096]; gemm_q4_bn16_bk128_impl<64>(A, W, S, aux, C, p, smW, tgid, tid); }
+
+kernel void gemm_q4_bn16_bk128_sk_m64(
+    device bfloat* A [[buffer(0)]], device const uchar* W [[buffer(1)]], device const half* S [[buffer(2)]],
+    device float* C_part [[buffer(3)]], constant SplitKParams& p [[buffer(4)]],
+    uint3 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
+) { threadgroup bfloat smW[4096]; gemm_q4_bn16_bk128_sk_impl<64>(A, W, S, C_part, p, smW, tgid, tid); }

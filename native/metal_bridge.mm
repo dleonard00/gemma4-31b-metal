@@ -72,6 +72,7 @@ struct MMContext {
 extern "C" {
 
 MMContext* mm_init(const char* metallib_path) {
+    mm_set_qos_interactive();
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev) {
@@ -83,7 +84,25 @@ MMContext* mm_init(const char* metallib_path) {
         id<MTLLibrary> lib = nil;
         if (metallib_path && metallib_path[0] != '\0') {
             NSString* pathStr = [NSString stringWithUTF8String:metallib_path];
-            if ([pathStr hasSuffix:@".metal"]) {
+            NSFileManager* fm = [NSFileManager defaultManager];
+            BOOL useSource = [pathStr hasSuffix:@".metal"];
+            if (!useSource) {
+                NSString* rootDir = [[pathStr stringByDeletingLastPathComponent] stringByDeletingLastPathComponent];
+                NSString* metalSrc = [[rootDir stringByAppendingPathComponent:@"metal"] stringByAppendingPathComponent:@"kernels_gemma4.metal"];
+                if (![fm fileExistsAtPath:pathStr]) {
+                    useSource = YES;
+                    pathStr = metalSrc;
+                } else if ([fm fileExistsAtPath:metalSrc]) {
+                    NSDate* libDate = [[fm attributesOfItemAtPath:pathStr error:nil] fileModificationDate];
+                    NSDate* srcDate = [[fm attributesOfItemAtPath:metalSrc error:nil] fileModificationDate];
+                    if (libDate && srcDate && [srcDate compare:libDate] == NSOrderedDescending) {
+                        fprintf(stderr, "[metal] kernels_gemma4.metal newer than %s — runtime-compiling Metal 4.1\n", metallib_path);
+                        useSource = YES;
+                        pathStr = metalSrc;
+                    }
+                }
+            }
+            if (useSource) {
                 NSString* rawSrc = [NSString stringWithContentsOfFile:pathStr encoding:NSUTF8StringEncoding error:&err];
                 if (!rawSrc) {
                     fprintf(stderr, "[metal] Failed to read shader source '%s': %s\n",
@@ -691,6 +710,15 @@ int mm_cmd_wait_ticket(MMContext* ctx, uint64_t ticket) {
 void mm_set_qos_interactive(void) {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     setpriority(PRIO_DARWIN_PROCESS, 0, 0);
+    static dispatch_once_t once;
+    static id activity = nil;
+    dispatch_once(&once, ^{
+        @autoreleasepool {
+            activity = [[NSProcessInfo processInfo]
+                beginActivityWithOptions:(NSActivityUserInitiated | NSActivityLatencyCritical)
+                                  reason:@"gemma4-31b-metal GPU inference"];
+        }
+    });
 }
 
 int mm_cmd_submit_and_wait(MMContext* ctx, MMCommitTiming* timing) {

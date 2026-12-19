@@ -328,7 +328,7 @@ struct Gemma4ThinkState {
 // ============================================================================
 struct StreamEvent {
     enum Type { TOKENS, DONE } type = TOKENS;
-    int32_t toks[32] = {};
+    int32_t toks[64] = {};
     int n_toks = 0;
     uint32_t prompt_tokens = 0;
     uint32_t cached_tokens = 0;
@@ -633,13 +633,13 @@ public:
         if (room == 0u) return -3;
 
         // 1. Zero-Cost Escalating 6-Gram Prompt-Lookup Hybrid (0.00ms draft on refactors; 100% lossless!)
-        if (eng->ngram_enabled() && rem_tokens >= 8 && room >= 34u) {
+        if (eng->ngram_enabled() && rem_tokens >= 8 && room >= 66u) {
             std::vector<int32_t> em;
-            em.reserve(32);
+            em.reserve(64);
             int32_t bonus = 0;
             if (eng->ngram_try_step_slot(slot, sl.cur_tok, sl.req->temperature, sl.req->top_k, sl.req->top_p,
-                                         sl.rng, (uint32_t)rem_tokens, em, bonus)) {
-                int cnt = std::min<int>((int)em.size(), rem_tokens);
+                                         sl.rng, (uint32_t)std::min<int>(rem_tokens, 64), em, bonus)) {
+                int cnt = std::min<int>((int)em.size(), std::min<int>(rem_tokens, 64));
                 for (int i = 0; i < cnt; ++i) out_buf[i] = em[i];
                 *out_cnt = cnt;
                 sl.cur_tok = bonus;
@@ -713,7 +713,7 @@ public:
                 uint32_t sid = it->first;
                 ActiveSlot& sl = it->second;
                 int rem = sl.req->max_tokens - (int)sl.gen_tokens;
-                int32_t out_buf[32];
+                int32_t out_buf[64];
                 int n_em = 0;
                 int rc = step_c1_slot(sl, rem, out_buf, &n_em);
                 sync_stats();
@@ -1510,7 +1510,16 @@ int main(int argc, char** argv) {
     std::string host         = getenv("GEMMA4_HOST")         ? getenv("GEMMA4_HOST")         : (getenv("HOST") ? getenv("HOST") : "0.0.0.0");
     int port                 = getenv("GEMMA4_PORT")         ? atoi(getenv("GEMMA4_PORT"))   : (getenv("PORT") ? atoi(getenv("PORT")) : 8113);
     uint32_t max_ctx         = getenv("GEMMA4_MAX_CTX")      ? (uint32_t)atoi(getenv("GEMMA4_MAX_CTX")) : (getenv("MAX_CTX") ? (uint32_t)atoi(getenv("MAX_CTX")) : 32768u);
-    uint32_t slots           = getenv("GEMMA4_SLOTS")        ? (uint32_t)atoi(getenv("GEMMA4_SLOTS"))   : (uint32_t)Gemma4Engine::MAX_SLOTS;
+    uint32_t def_slots       = 8u;
+    {
+        char brand[128] = {};
+        size_t blen = sizeof(brand) - 1;
+        if (::sysctlbyname("machdep.cpu.brand_string", brand, &blen, nullptr, 0) == 0 &&
+            std::strstr(brand, "Ultra") != nullptr) {
+            def_slots = (uint32_t)Gemma4Engine::MAX_SLOTS; // 16 lazy KV slots on M5 Ultra (+0.00 GiB cold RSS!)
+        }
+    }
+    uint32_t slots           = getenv("GEMMA4_SLOTS")        ? (uint32_t)atoi(getenv("GEMMA4_SLOTS"))   : def_slots;
     std::string shader_path;
     std::string repo_dir = ".";
 

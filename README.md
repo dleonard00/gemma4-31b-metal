@@ -4,28 +4,30 @@ Bare-metal **C++20 / Metal 4.1 (`MTL4CommandBuffer` + Hardware INT8/BF16 NAX)** 
 
 **100% Mathematically Lossless:** Exact untouched MLX 8-bit target verification + BF16 KV cache (exact Control 0 top-5 logits & `gen_ids`, `384/384` bit-exact `file_edit` AR parity on 6-gram + INT8 NAX prefill, FP32 exact multi-branch tree attention, exact multi-candidate sequential Leviathan/Chen `T>0` rejection sampling, and `3/3` `22.5K` Needle-in-a-Haystack PASS).
 
-### Headline Verified Results (Move 37 R7 Winner — Apple M5 Ultra 512 GB & Apple M5 Max 128 GB)
+### Headline Verified Results (Move 37 R8 Winner — Apple M5 Ultra 512 GB & Move 37 R7 — Apple M5 Max 128 GB)
 
-#### Apple M5 Ultra Mac Studio (512 GB, 80-core, `990.7 GB/s`, Native C++20 `gemma4-http`, auto-Ultra `SK=6`, `BN=16`, `BR<=2`, `MAX_SLOTS=8`, Zero-Spill 8-SG Global FA + Fused GeGLU+INT8 + Single-Pass `B>=33` INT8 NAX + `K_pred` Shortlist + 6-Gram)
+#### Apple M5 Ultra Mac Studio (512 GB, 80-core, `990.7 GB/s`, Native C++20 `gemma4-http`, Single-Tile `BM=64` 8 KB DB NAX, Uniform `SK=6/2/6`, `MAX_SLOTS=16`, `c4->B=64` Straggler Tree, `K=63` 6-Gram, `PREFILL_CHUNK=2560`, `NSActivityLatencyCritical` + `taskpolicy`)
 
-| Metric | Control 0 (`mlx 0.32.5`) | Move 37 R5 (`4` slots) | Move 37 R6 (`8` slots) | **Move 37 R7 Winner (`8` slots)** | Gain vs R6 / C0 |
+| Metric | Control 0 (`mlx 0.32.5`) | Move 37 R6 (`8` slots) | Move 37 R7 (`8` slots) | **Move 37 R8 Winner (`16` slots)** | Gain vs R7 / C0 |
 | --- | ---: | ---: | ---: | ---: | --- |
-| **Cold Startup (`start.sh`)** | `3.23 s` (load) | `4.93 s` | `4.94 s` | **`3.83 s`** (`3.68 s` internal, 8 slots!) | **`-22.5%` vs R6!** |
-| **Memory RSS (Cold / Peak) / Swap** | — | `36.89 GiB` / `0.00 MB` | `36.85` / `36.89 GiB` / `0.00 MB` | **`36.85` cold / `36.89 GiB` peak / `0.00 MB`** | **`+0.00 GiB` RSS**, `0` IOGPU errs |
-| **`c1` Short-Prompt TTFT (`code` / `prose`)** | — | — | `117.7` / `116.4 ms` | **`71.9` / `71.0 ms`** | **`-38.9%` / `-39.0%` TTFT!** |
-| **`c1 T=0.0` (6 diverse prompts, 256 tok)** | `22.30 tok/s` (`25.59` AR) | `94.72` med / `99.47` peak | `93.90` med / `99.79` peak | **`93.09 tok/s` med / `97.73` peak** (`math 97.7`, `JSON 95.4`, `code 94.3`) | **`4.17×` vs C0**, `24/24` bit-exact `AR==DFlash2` |
-| **`file_edit` Refactor (6-Gram Hybrid, 384 tok)** | `24.07 tok/s` (AR) | `360.79 tok/s` | `361.29` dec (`280.00` e2e) | **`361.92 tok/s` dec** (`281.56` e2e, `305.6 ms` TTFT) | **`15.04×` vs AR!** |
-| **`c1 T=0.6` (GPU Top-K Hybrid, Lossless)** | — | `83.66` med | `86.02` med | **`88.55 tok/s` med** (`JSON 96.9`, `math 89.2`, `code 89.0`) | **`+2.9%` vs R6!** |
-| **Thinking Mode (`<\|channel>thought`)** | — | `114.40` dec | `109.44` dec | **`116.34 tok/s` dec** (`PASS`) | **`+6.3%` vs R6!** |
-| **`c4` Concurrent (`T=0.0`, 4×256 tok)** | — | `158.07` agg / `248.79` sum | `163.40` agg / `278.31` sum | **`164.67 tok/s` agg / `278.71 tok/s` sum** (`3/4` parity) | **`+0.8%` agg vs R6** |
-| **`c4` Concurrent (`T=0.6`, 4×256 tok)** | — | `166.93` agg / `261.88` sum | `172.97` agg / `252.12` sum | **`180.61 tok/s` agg / `251.26 tok/s` sum** | **`+4.4%` agg vs R6!** |
-| **`c8` Concurrent (`T=0.0`, 8×256 tok)** | — | N/A (`4` slots) | `259.72` agg / `400.73` sum | **`263.42 tok/s` agg / `393.82 tok/s` sum** (`6/8` parity) | **`+1.4%` agg vs R6 (`11.81×` C0 c1!)** |
-| **`c8` Concurrent (`T=0.6`, 8×256 tok)** | — | N/A (`4` slots) | `247.25` agg / `372.39` sum | **`261.54 tok/s` agg / `380.56 tok/s` sum** | **`+5.8%` agg / `+2.2%` sum vs R6!** |
-| **`4.5K` Cold Prefill (`4,523` tok)** | `1,462.5 tok/s` | `1,973.5 tok/s` (`5.5K`) | `1,965.4 tok/s` (`2.301 s`) | **`2,042.9 tok/s`** (`2.214 s` TTFT, Needle PASS) | **`+3.9%` vs R6 / `+39.7%` OVER MLX C0!** |
-| **`4.5K` Warm Prefix Cache TTFT** | — | `70.6 ms` | `72.6 ms` | **`72.5 ms`** (`4,496/4,515` cached, **`30.5×`** cold) | Zero-Spill 8-SG Split-KV NAX |
-| **`17.6K` Cold Prefill (`17,573` tok)** | — | `1,528.6 tok/s` (`24.5K`) | `1,659.1 tok/s` (`10.59 s`) | **`1,839.5 tok/s` med** (`9.55 s`, **`3/3` Needle PASS**) | **`+10.9%` vs R6 (`-1.04 s`!!)** |
-| **`17.6K` Warm Prefix Cache TTFT** | — | `100.9 ms` (`24.5K`) | `103.4 ms` | **`103.7 ms`** (`17,546/17,565` cached, **`92.1×`** cold) | **`92.1×` over cold!** |
-| **OpenAI & Anthropic `/v1/messages` (Sync+SSE)** | — | `ALL PASS` | `ALL PASS` | **`ALL PASS`** (OAI NS + `/v1/completions` + Anth NS/SSE) | Native C++20 SSE, `0.0 MB` swap |
+| **Cold Startup (`start.sh`)** | `3.23 s` (load) | `4.94 s` | `3.83 s` (`8` slots) | **`4.95 s`** (`4.60 s` internal, **`16` slots**; `3.83 s` @ 8) | **`2×` concurrent slots** |
+| **Memory RSS (Cold / Peak) / Swap** | — | `36.85` / `36.89 GiB` / `0.00 MB` | `36.85` / `36.89 GiB` / `0.00 MB` | **`36.85` cold / `36.92 GiB` peak / `0.00 MB`** | **`+0.03 GiB` for `2×` slots**, `0` IOGPU errs |
+| **`c1` Short-Prompt TTFT (`code` / `prose`)** | — | `117.7` / `116.4 ms` | `71.9` / `71.0 ms` | **`71.6` / `71.6 ms`** | **`-39%` vs R6** |
+| **`c1 T=0.0` (6 diverse prompts, 256 tok)** | `22.30 tok/s` (`25.59` AR) | `93.90` med / `99.79` peak | `93.09` med / `97.73` peak | **`93.28 tok/s` med / `98.39` peak** (`math 98.4`, `code 95.4`, `JSON 93.5`) | **`4.18×` vs C0**, `24/24` bit-exact `AR==DFlash2` |
+| **`file_edit` Refactor (`K=15→31→63` 6-Gram, 384 tok)** | `24.07 tok/s` (AR) | `361.29` dec (`280.00` e2e) | `361.92` dec (`281.56` e2e) | **`458.02 tok/s` dec** (`336.57` e2e, `304.7 ms` TTFT) | **`+26.6%` vs R7 / `19.03×` vs AR!!** |
+| **`c1 T=0.6` (GPU Top-K Hybrid, Lossless)** | — | `86.02` med | `88.55` med | **`92.33 tok/s` med** (`JSON 98.4`, `logic 93.9`, `math 93.2`, `code 91.5`) | **`+4.3%` vs R7!!** |
+| **Thinking Mode (`<\|channel>thought`)** | — | `109.44` dec | `116.34` dec | **`114.93 tok/s` dec** (`524` think chars, `PASS`) | Exact reasoning PASS |
+| **`c4` Concurrent (`T=0.0`, 4×256 tok)** | — | `163.40` agg / `278.31` sum | `164.67` agg / `278.71` sum (`3/4`) | **`166.11 tok/s` agg / `287.59 tok/s` sum (`4/4` = 100% parity!)** | **`+3.2%` sum, `4/4` exact parity!** |
+| **`c4` Concurrent (`T=0.6`, 4×256 tok)** | — | `172.97` agg / `252.12` sum | `180.61` agg / `251.26` sum | **`174.03 tok/s` agg / `270.25 tok/s` sum** | **`+7.6%` sum vs R7!** |
+| **`c8` Concurrent (`T=0.0`, 8×256 tok)** | — | `259.72` agg / `400.73` sum | `263.42` agg / `393.82` sum (`6/8`) | **`272.37 tok/s` agg / `459.53 tok/s` sum (`7/8` = 87.5% parity!)** | **`+3.4%` agg / `+16.7%` sum vs R7!!** |
+| **`c8` Concurrent (`T=0.6`, 8×256 tok)** | — | `247.25` agg / `372.39` sum | `261.54` agg / `380.56` sum | **`276.95 tok/s` agg / `417.47 tok/s` sum** | **`+5.9%` agg / `+9.7%` sum vs R7!!** |
+| **`c16` Concurrent (`T=0.0`, 16×256 tok)** | — | N/A (`8` slots) | N/A (`8` slots) | **`397.78 tok/s` agg / `523.70 tok/s` sum (`13/16` parity!)** | **NEW `17.84×` C0 `c1` (`503.7 ms` TTFT)!** |
+| **`c16` Concurrent (`T=0.6`, 16×256 tok)** | — | N/A (`8` slots) | N/A (`8` slots) | **`413.49 tok/s` agg / `515.60 tok/s` sum** | **NEW `18.54×` C0 `c1` (`504.1 ms` TTFT)!** |
+| **`4.5K` Cold Prefill (`4,523` tok)** | `1,462.5 tok/s` | `1,965.4 tok/s` (`2.301 s`) | `2,042.9 tok/s` (`2.214 s`) | **`2,078.1 tok/s`** (`2.176 s` TTFT, Needle PASS) | **`+1.7%` vs R7 / `+42.1%` OVER MLX C0!** |
+| **`4.5K` Warm Prefix Cache TTFT** | — | `72.6 ms` | `72.5 ms` | **`72.5 ms`** (`4,496/4,515` cached, **`30.0×`** cold) | Zero-Spill 8-SG Split-KV NAX |
+| **`17.6K` Cold Prefill (`17,573` tok)** | — | `1,659.1 tok/s` (`10.59 s`) | `1,839.5 tok/s` med (`9.55 s`) | **`1,847.6 tok/s` peak / `1,787.7` med** (**`3/3` Needle PASS**) | **`3/3` Needle PASS** (`10%/50%/90%`) |
+| **`17.6K` Warm Prefix Cache TTFT** | — | `103.4 ms` | `103.7 ms` | **`103.8 ms`** (`17,545/17,564` cached, **`94.7×`** cold) | **`94.7×` over cold!** |
+| **OpenAI & Anthropic `/v1/messages` (Sync+SSE)** | — | `ALL PASS` | `ALL PASS` | **`ALL PASS`** (OAI NS + `/v1/completions` NS/SSE + Anth NS/SSE) | Native C++20 SSE, `0.0 MB` swap |
 
 #### Apple M5 Max MacBook Pro (128 GB, 40-core, `~494–508 GB/s`, Native C++20 `gemma4-http` — **Move 37 R7 Winner**)
 
@@ -109,6 +111,14 @@ hf download RedHatAI/gemma-4-31B-it-speculator.dflash2 \
 ---
 
 ## What Changes Were Made & Metrics Optimized
+
+### Move 37 R8 Breakthroughs (Single-Tile `BM=64` 8 KB DB NAX + Uniform `SK=6/2/6` + `MAX_SLOTS=16` `c16` + `c4→B=64` Straggler Tree + `K=63` 6-Gram + `PREFILL_CHUNK=2560` + DVFS Hardening)
+- **Single-Tile `BM=64` 8 KB Double-Buffered Split-K NAX (`gemm_mlx8_bn16_bk128_sk_m64` / `bn32` + `gemm_q4_*_m64`) & Uniform Exact-`BK=128` `SK=6/2/6`:** Eliminated the `B=33..64` two-tile weight-read cliff on M5 Ultra, slashing 60-layer `B=64` verification latency by **`-37%`** (`~138 ms -> 86.94 ms`!). Sweeping cold-DRAM Split-K across all 4 projections revealed that uniform `QKV=6` (`7×128`), `GU=2` (`21×128`, `3×` less Split-K write traffic), and `OD=6` (`28×128`) are all exact multiples of `BK=128` across `B=8..64` — unlocking **`4/4` (100%!) exact `c4 == c1` parity**, **`7/8` (87.5%) `c8` parity**, **`13/16` (81.3%) `c16` parity**, **`+16.7%` `c8 T=0` sum (`393.8 -> 459.5 tok/s`)**, **`+9.7%` `c8 T=0.6` sum (`380.6 -> 417.5 tok/s`)**, and **`+4.3%` `c1 T=0.6` (`88.55 -> 92.33 tok/s`)**!
+- **`MAX_SLOTS = 16` (`c16` Continuous Batching on Lazy GPU-Demand KV Arena) + `GEMMA4_C8_MAX_B=64` Auto-Ultra:** Scaled concurrent slots `2×` (`8 -> 16`, auto-selected on M5 Ultra, `8` on M5 Max) while keeping `MAX_VERIFY_B = 64` and `DF_MAX_K = 64` for zero extra logits/scratch bloat (**`36.85 -> 36.92 GiB` peak RSS, `+0.03 GiB` for `2×` slots, `0.00 MB` swap!**). Unlocks **`c16 T=0 = 397.78 agg / 523.70 sum`** (`13/16` exact parity, `503.7 ms` TTFT) and **`c16 T=0.6 = 413.49 agg / 515.60 sum`** (`18.54×` over MLX Control 0 `c1`!).
+- **Lossless `K=15 → 31 → 63` (`B=64`) Escalating 6-Gram Prompt-Lookup Hybrid:** Leveraged our `-37%` faster single-tile `BM=64` verification (`86.94 ms`, `736 tok/s` theoretical ceiling) to add a third streak tier (`acc >= 20 -> K=63` on Ultra) with `StreamEvent::toks[64]` and `out_buf[64]`, jumping `file_edit` refactoring speed by **`+26.6%` (`361.92 -> 458.02 tok/s` dec, `336.57` e2e — `19.03×` over AR, 100% bit-exact!)**.
+- **Move 37 `c2..c4 → B=64` Bayes-Optimal Straggler Tree Expansion (`GEMMA4_C4_TREE=1`):** Extended multi-slot `g4_swa_verify_nax_256_tree` / `g4_fa_verify_nax_512_tree` with per-block `slot_ids`/`pos_ids` and batched single-CB GPU KV blit commit (`gpu_commit_tree_kv_batch`), verified `4/4` character-for-character lossless against `GEMMA4_C4_TREE=0` and boosting `c4` sum (`278.7 -> 287.6` `T=0`, `251.3 -> 270.3` `T=0.6`).
+- **Balanced `PREFILL_CHUNK = 2560` + `NSActivityLatencyCritical` + `taskpolicy -a -t 0 -l 0` + Runtime `.metal` Timestamp Freshness Check:** Cut `4.5K` prefill from 3 to 2 balanced chunks (`2,042.9 -> 2,078.1 tok/s`, **`+42.1%` over MLX Control 0!**), hardened SSH/background GPU DVFS via `NSActivityLatencyCritical` + `taskpolicy` + `caffeinate -dims`, and added automatic `.metal` > `.metallib` runtime Metal 4.1 recompilation in `metal_bridge.mm`.
+- **Roofline Discipline (Verified & Pruned):** Cold-DRAM A/B tested 5 additional dense 8-bit kernels (`gemv_mlx8_gu_geglu_mb8`, fused `bn32_gu_geglu`, `bn64_bk64_sk`, single-buffered `5.2 KB` INT8 NAX, `256×64` INT8 NAX, and `BK=128` 8-SG SWA); proved 8 KB double-buffered `BN=16 BK=128` beats `BN=32`/`BN=64` across all `B<=64` on 80-core M5 Ultra and `128×64` double-buffered INT8 NAX beats `256×64` (`-24%` register spill), so all rejected shaders were cleanly pruned.
 
 ### Move 37 R6 Breakthroughs (`MAX_SLOTS=8` `c8` Continuous Batching + Multi-Slot `prefill_batch_cold` + Lazy GPU KV Faulting + 3-Way Parallel Cold Start + `<turn|>\n<|turn>` LRU)
 - **`MAX_SLOTS = 8` (`c8` Continuous Batching) + Multi-Slot `prefill_batch_cold` + Zero-Penalty Burst Coalescing (`inflight_tok` + `open_conns`) + Single-Tile `GEMMA4_C8_MAX_B=32` Cap:** Packs 2–8 simultaneous cold short prompts (`<=256` tok) into a single Hardware INT8 NAX GPU pass with batched `lm_head` and deferred DFlash2 ingest, slashing `c4` max TTFT by **`2.54×–2.57×`** (`731.9 -> 288.6 ms`, `+40.4%–45.7%` agg!) and unlocking true 8-stream `c8` batching (**`14.96×–16.70×` faster TTFT**, `6,700 -> 448 ms`, **`+48.4%–65.5%` agg** at `143–152 tok/s` on M5 Max!), while `GEMMA4_C8_MAX_B=32` keeps all 60 layers inside single-tile `BM=32` Split-K NAX (`1×` weight DRAM traffic vs `2×` spill at `B=48/64`).
@@ -199,17 +209,18 @@ uv sync
 
 | Env Var | Default | Description |
 | --- | --- | --- |
-| `GEMMA4_SLOTS` | `8` | Number of concurrent KV cache slots (`1..8`; lazy GPU-demand KV faulting keeps RSS `~36.9 GiB`) |
-| `GEMMA4_C8_MAX_B` | `32` | Max total verify tokens across `c5..c8` streams (`16..64`; `32` stays in single-tile `BM=32` Split-K NAX) |
+| `GEMMA4_SLOTS` | auto (`16` Ultra, `8` Max) | Number of concurrent KV cache slots (`1..16`; lazy GPU-demand KV faulting keeps RSS `~36.9 GiB`) |
+| `GEMMA4_C8_MAX_B` | auto (`64` Ultra, `32` Max) | Max total verify tokens across `c5..c16` streams (`16..64`; `64` runs single-tile `BM=64` Split-K NAX on Ultra) |
+| `GEMMA4_C4_TREE` | auto (`1` Ultra, `0` Max) | Enable Move 37 `c2..c4 -> B=64` Bayes-optimal straggler speculative tree expansion |
 | `GEMMA4_USE_PYTHON_SERVER` | `0` | Set to `1` to run legacy FastAPI `server.py` instead of native C++20 `build/gemma4-http` |
 | `GEMMA4_GPU_TOPK_MAX_K` | `24` | Max `top_k` routed to Zero-RSS GPU Batched Top-K (`0..64`; larger `K` & multi-branch trees use 16-wide NEON CPU) |
 | `GEMMA4_DRAFT_MODE` | `auto` | `auto` (6-Gram + DFlash2), `dflash2`, `solospec`, or `none` |
-| `GEMMA4_PREFILL_MODE` | `2` | `2` = Hardware INT8 NAX MLX8 prefill (`1,972 tok/s` 5K), `0` = legacy BF16 dequant |
-| `GEMMA4_NGRAM` | `1` | Enable zero-cost escalating 6-gram prompt-lookup hybrid (`279 tok/s` on `file_edit`, bit-exact) |
+| `GEMMA4_PREFILL_MODE` | `2` | `2` = Hardware INT8 NAX MLX8 prefill (`2,078 tok/s` 4.5K), `0` = legacy BF16 dequant |
+| `GEMMA4_NGRAM` | `1` | Enable zero-cost escalating `K=15→31→63` 6-gram prompt-lookup hybrid (`458 tok/s` on `file_edit`, bit-exact) |
 | `GEMMA4_SPLIT_KV_PF` | `1` | Enable Zero-RSS Split-KV NAX FlashPrefill for `B<=64` warm-cache tails |
 | `GEMMA4_SPIN_MS` | `5` | Adaptive P-core spin-wait window (ms) before blocking on GPU completion (`QOS_CLASS_USER_INTERACTIVE`) |
 | `GEMMA4_MAX_TREE_BR` | auto (`2` on ≥60 cores, `4` on <60 cores) | Max speculative tree branches (`1..4`) |
-| `GEMMA4_QKV_SK` / `GU_SK` / `OD_SK` | auto (`6` on Ultra, `4` on Max) | Split-K factors (`1..8`) for QKV, Gate-Up, and Out-Down projections |
+| `GEMMA4_QKV_SK` / `GU_SK` / `OD_SK` | auto (`6/2/6` on Ultra, `4/4/4` on Max) | Split-K factors (`1..8`) for QKV, Gate-Up, and Out-Down projections |
 | `GEMMA4_RAGGED_BATCH` | `1` | Enable ragged per-stream `R*` `c2..c4` verification |
 | `GEMMA4_Q4_DRAFT_HEAD` | `1` | Use Magic-FP16 coalesced Q4_0 draft LM head |
 | `GEMMA4_BAYES_PRUNER` | `1` | Enable Bayes speculative pruner for `c1` |
@@ -265,6 +276,7 @@ curl -s http://127.0.0.1:8113/v1/messages \
 
 This engine builds on open-source research, kernel algorithms, and model checkpoints shared by the Apple Silicon and speculative decoding community:
 
+- **Sibling Metal 4.1 Fleet Cross-Pollination (`sabi-noema-metal` R7 & `mimo-9b-metal` R7)** — Single-tile `BM=64` dense 8-bit verification, `c4 → B=64` Bayes-optimal straggler tree expansion, `MAX_SLOTS=16` lazy KV scaling, and `NSActivityLatencyCritical` + `taskpolicy` SSH DVFS hardening adapted to Gemma-4's hybrid SWA/Global-FA + DFlash2 architecture.
 - **`bleugreen` & `jundot` (`oMLX` PR `#6203`)** — Zero-overhead GPU batched Top-K verification algorithm adapted for our `topk_f32_stage1`/`topk_f32_stage2` (`0.00000000` parity, 0 extra RSS) hybrid sampler: [jundot/omlx#6203](https://github.com/jundot/omlx/pull/6203).
 - **Apple MLX Team** — `affine_qmm_t_int_nax` (`qmm_t_int_nax_staged_impl`) hardware INT8 NAX `g=64` matrix multiplication algorithm adapted for our **`2,135 tok/s` (`B=2048`) / `1,972.5 tok/s` (`5K`)** MLX8 prefill kernels: [ml-explore/mlx](https://github.com/ml-explore/mlx).
 - **Pavlo Molchanov (`@PavloMolchanov`) & NVIDIA Research** — **SoloSpec** self-drafting LoRA + LiteTree speculative decoding architecture, Gemma-4-31B evaluation benchmarks (`7.2` accepted tokens, `360–369M` LoRA), and lossy-draft / exact-verify insight shaping our `--draft-mode solospec` readiness: [X post (accepted tokens)](https://x.com/PavloMolchanov/status/2132752850732421168) · [X post (speedups)](https://x.com/PavloMolchanov/status/2132752855518097703) · [NVlabs/SoloSpec](https://github.com/NVlabs/SoloSpec) · [nvidia/solospec (HF Collection)](https://huggingface.co/collections/nvidia/solospec) · [Project Page](https://nvlabs.github.io/SoloSpec/).

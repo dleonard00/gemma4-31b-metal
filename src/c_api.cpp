@@ -107,8 +107,9 @@ int32_t gemma4_step_c1(void* handle, int32_t slot, int32_t rem_tokens,
         std::vector<int32_t> em;
         em.reserve(32);
         int32_t bonus = 0;
-        if (eng.ngram_try_step_slot(slot, r.cur_tok, r.temp, r.top_k, r.top_p, r.rng, (uint32_t)rem_tokens, em, bonus)) {
-            int cnt = std::min<int>((int)em.size(), rem_tokens);
+        int cap = std::min<int>(rem_tokens, 32);
+        if (eng.ngram_try_step_slot(slot, r.cur_tok, r.temp, r.top_k, r.top_p, r.rng, (uint32_t)cap, em, bonus)) {
+            int cnt = std::min<int>((int)em.size(), cap);
             for (int i = 0; i < cnt; ++i) emitted_out[i] = em[i];
             *emitted_cnt_out = cnt;
             r.cur_tok = bonus;
