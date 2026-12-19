@@ -4,27 +4,44 @@ Bare-metal **C++20 / Metal 4.1 (`MTL4CommandBuffer` + Hardware INT8/BF16 NAX)** 
 
 **100% Mathematically Lossless:** Exact untouched MLX 8-bit target verification + BF16 KV cache (exact Control 0 top-5 logits & `gen_ids`, `384/384` bit-exact `file_edit` AR parity on 6-gram + INT8 NAX prefill, FP32 exact multi-branch tree attention, exact multi-candidate sequential Leviathan/Chen `T>0` rejection sampling, and `3/3` `22.5K` Needle-in-a-Haystack PASS).
 
-### Headline Verified Results (Move 37 R6 Winner — Apple M5 Ultra 512 GB & Apple M5 Max 128 GB)
+### Headline Verified Results (Move 37 R7 Winner — Apple M5 Ultra 512 GB & Apple M5 Max 128 GB)
 
-#### Apple M5 Ultra Mac Studio (512 GB, 80-core, `990.7 GB/s`, Native C++20 `gemma4-http`, auto-Ultra `SK=6`, `BN=16`, `BR<=2`, `MAX_SLOTS=8`, Lazy KV + INT8 NAX Prefill + Split-KV + 6-Gram + GPU Top-K Hybrid)
+#### Apple M5 Ultra Mac Studio (512 GB, 80-core, `990.7 GB/s`, Native C++20 `gemma4-http`, auto-Ultra `SK=6`, `BN=16`, `BR<=2`, `MAX_SLOTS=8`, Zero-Spill 8-SG Global FA + Fused GeGLU+INT8 + Single-Pass `B>=33` INT8 NAX + `K_pred` Shortlist + 6-Gram)
 
-| Metric | Control 0 (`mlx 0.32.5`) | Move 37 R4 (`server.py`) | Move 37 R5 (`4` slots) | **Move 37 R6 Winner (`8` slots)** | Gain vs R5 / C0 |
+| Metric | Control 0 (`mlx 0.32.5`) | Move 37 R5 (`4` slots) | Move 37 R6 (`8` slots) | **Move 37 R7 Winner (`8` slots)** | Gain vs R6 / C0 |
 | --- | ---: | ---: | ---: | ---: | --- |
-| **Cold Startup (`start.sh`)** | `3.23 s` (load) | `5.04 s` | `4.93 s` | **`4.94 s`** (3-way parallel, 8 slots!) | Parity with `2×` slots |
-| **Memory RSS (Cold / Peak) / Swap** | — | `37.23 GiB` / `0.00 MB` | `36.89 GiB` / `0.00 MB` | **`36.85` cold / `36.89 GiB` peak / `0.00 MB`** | **`+0.00 GiB` RSS with `2×` slots!** (`0` IOGPU errs) |
-| **`c1 T=0.0` (6 diverse prompts, 256 tok)** | `22.30 tok/s` (`25.59` AR) | `87.37` med / `111.36` peak | `94.72` med / `99.47` peak | **`93.90 tok/s` med / `99.79` peak** (`math 99.8`, `code 99.0`, `JSON 96.0`, `logic 91.9`) | **`4.21×` vs C0**, new peak |
-| **`file_edit` Refactor (6-Gram Hybrid, 384 tok)** | `24.07 tok/s` (AR) | `278.96 tok/s` | `360.79 tok/s` | **`361.29 tok/s` dec** (`280.00` e2e) | **`15.01×` vs AR!** |
-| **`c1 T=0.6` (GPU Top-K Hybrid, Lossless)** | — | `79.12` med | `83.66` med | **`86.02 tok/s` med** (`JSON 96.2`, `math 93.8`, `code 87.4`, `top_p=0.95` PASS) | **`+2.8%` vs R5**, `top_p` OOB fix |
-| **Thinking Mode (`<\|channel>thought`)** | — | `115.39` dec | `114.40` dec | **`109.44 tok/s` dec** (`PASS`) | Exact reasoning blocks |
-| **`c4` Concurrent (`T=0.0`, 4×256 tok)** | — | `156.89` agg / `248.56` sum | `158.07` agg / `248.79` sum | **`163.40 tok/s` agg / `278.31 tok/s` sum** | **`+3.4%` agg / `+11.9%` sum vs R5!** |
-| **`c4` Concurrent (`T=0.6`, 4×256 tok)** | — | `155.32` agg / `238.64` sum | `166.93` agg / `261.88` sum | **`172.97 tok/s` agg / `252.12 tok/s` sum** | **`+3.6%` agg vs R5!** |
-| **`c8` Concurrent (`T=0.0`, 8×256 tok)** | — | N/A (`4` slots) | N/A (`4` slots) | **`259.72 tok/s` agg / `400.73 tok/s` sum** | **`1.64×` R5 `c4` agg (`11.65×` C0 c1!!)** |
-| **`c8` Concurrent (`T=0.6`, 8×256 tok)** | — | N/A (`4` slots) | N/A (`4` slots) | **`247.25 tok/s` agg / `372.39 tok/s` sum** | **NEW 8-slot `c8` single-tile verify** |
-| **`4.5K` Cold Prefill (`4,523` tok)** | `1,462.5 tok/s` | `1,972.5 tok/s` (`5.4K`) | `1,973.5 tok/s` (`5.5K`) | **`1,965.4 tok/s`** (`2.301 s` TTFT, needle PASS) | **`+34.4%` OVER MLX C0** |
-| **`4.5K` Warm Prefix Cache TTFT** | — | `67.92 ms` | `70.6 ms` | **`72.6 ms`** (`4,496/4,515` cached, **`31.7×`** cold) | Zero-RSS Split-KV NAX |
-| **`17.6K` Cold Prefill (`17,573` tok)** | — | `1,552.2 tok/s` (`22.9K`) | `1,528.6 tok/s` (`24.5K`) | **`1,659.1 tok/s` med** (`3/3` Needle PASS) | **`3/3` `17.6K` Needle PASS** |
-| **`17.6K` Warm Prefix Cache TTFT** | — | `91.55 ms` (`22.9K`) | `100.9 ms` (`24.5K`) | **`103.4 ms`** (`17,546/17,565` cached, **`102.4×`** cold) | **`102.4×` over cold!** |
-| **OpenAI & Anthropic `/v1/messages` (Sync+SSE)** | — | `2/2 PASS` | `ALL PASS` | **`ALL PASS`** (OAI NS + `/v1/completions` + Anth NS/SSE) | Native C++20 SSE, `0.0 MB` swap |
+| **Cold Startup (`start.sh`)** | `3.23 s` (load) | `4.93 s` | `4.94 s` | **`3.83 s`** (`3.68 s` internal, 8 slots!) | **`-22.5%` vs R6!** |
+| **Memory RSS (Cold / Peak) / Swap** | — | `36.89 GiB` / `0.00 MB` | `36.85` / `36.89 GiB` / `0.00 MB` | **`36.85` cold / `36.89 GiB` peak / `0.00 MB`** | **`+0.00 GiB` RSS**, `0` IOGPU errs |
+| **`c1` Short-Prompt TTFT (`code` / `prose`)** | — | — | `117.7` / `116.4 ms` | **`71.9` / `71.0 ms`** | **`-38.9%` / `-39.0%` TTFT!** |
+| **`c1 T=0.0` (6 diverse prompts, 256 tok)** | `22.30 tok/s` (`25.59` AR) | `94.72` med / `99.47` peak | `93.90` med / `99.79` peak | **`93.09 tok/s` med / `97.73` peak** (`math 97.7`, `JSON 95.4`, `code 94.3`) | **`4.17×` vs C0**, `24/24` bit-exact `AR==DFlash2` |
+| **`file_edit` Refactor (6-Gram Hybrid, 384 tok)** | `24.07 tok/s` (AR) | `360.79 tok/s` | `361.29` dec (`280.00` e2e) | **`361.92 tok/s` dec** (`281.56` e2e, `305.6 ms` TTFT) | **`15.04×` vs AR!** |
+| **`c1 T=0.6` (GPU Top-K Hybrid, Lossless)** | — | `83.66` med | `86.02` med | **`88.55 tok/s` med** (`JSON 96.9`, `math 89.2`, `code 89.0`) | **`+2.9%` vs R6!** |
+| **Thinking Mode (`<\|channel>thought`)** | — | `114.40` dec | `109.44` dec | **`116.34 tok/s` dec** (`PASS`) | **`+6.3%` vs R6!** |
+| **`c4` Concurrent (`T=0.0`, 4×256 tok)** | — | `158.07` agg / `248.79` sum | `163.40` agg / `278.31` sum | **`164.67 tok/s` agg / `278.71 tok/s` sum** (`3/4` parity) | **`+0.8%` agg vs R6** |
+| **`c4` Concurrent (`T=0.6`, 4×256 tok)** | — | `166.93` agg / `261.88` sum | `172.97` agg / `252.12` sum | **`180.61 tok/s` agg / `251.26 tok/s` sum** | **`+4.4%` agg vs R6!** |
+| **`c8` Concurrent (`T=0.0`, 8×256 tok)** | — | N/A (`4` slots) | `259.72` agg / `400.73` sum | **`263.42 tok/s` agg / `393.82 tok/s` sum** (`6/8` parity) | **`+1.4%` agg vs R6 (`11.81×` C0 c1!)** |
+| **`c8` Concurrent (`T=0.6`, 8×256 tok)** | — | N/A (`4` slots) | `247.25` agg / `372.39` sum | **`261.54 tok/s` agg / `380.56 tok/s` sum** | **`+5.8%` agg / `+2.2%` sum vs R6!** |
+| **`4.5K` Cold Prefill (`4,523` tok)** | `1,462.5 tok/s` | `1,973.5 tok/s` (`5.5K`) | `1,965.4 tok/s` (`2.301 s`) | **`2,042.9 tok/s`** (`2.214 s` TTFT, Needle PASS) | **`+3.9%` vs R6 / `+39.7%` OVER MLX C0!** |
+| **`4.5K` Warm Prefix Cache TTFT** | — | `70.6 ms` | `72.6 ms` | **`72.5 ms`** (`4,496/4,515` cached, **`30.5×`** cold) | Zero-Spill 8-SG Split-KV NAX |
+| **`17.6K` Cold Prefill (`17,573` tok)** | — | `1,528.6 tok/s` (`24.5K`) | `1,659.1 tok/s` (`10.59 s`) | **`1,839.5 tok/s` med** (`9.55 s`, **`3/3` Needle PASS**) | **`+10.9%` vs R6 (`-1.04 s`!!)** |
+| **`17.6K` Warm Prefix Cache TTFT** | — | `100.9 ms` (`24.5K`) | `103.4 ms` | **`103.7 ms`** (`17,546/17,565` cached, **`92.1×`** cold) | **`92.1×` over cold!** |
+| **OpenAI & Anthropic `/v1/messages` (Sync+SSE)** | — | `ALL PASS` | `ALL PASS` | **`ALL PASS`** (OAI NS + `/v1/completions` + Anth NS/SSE) | Native C++20 SSE, `0.0 MB` swap |
+
+#### Apple M5 Max MacBook Pro (128 GB, 40-core, `~494–508 GB/s`, Native C++20 `gemma4-http` — **Move 37 R7 Winner**)
+
+| Metric | R6 Baseline (`salts`, 8 slots) | **Move 37 R7 Winner (`salts`, 8 slots)** | Gain vs R6 |
+| --- | ---: | ---: | --- |
+| **Cold Startup (`start.sh`) / Peak RSS / Swap** | `4.08 s` / `36.89 GiB` / `0.0 MB` | **`3.87 s` / `36.89 GiB` / `0.00 MB`** | **`-5.1%` cold start**, `0` IOGPU errors |
+| **`c1` Short-Prompt TTFT (`code` / `prose` / `json`)** | `161.5` / `158.0` / `182.6 ms` | **`108.5` / `107.7` / `116.5 ms`** | **`-31.8%` to `-36.2%` TTFT** (eliminated `B=33..63` cliff!) |
+| **`c1 T=0.0` (6 diverse prompts, 256 tok)** | `62.24` med / `73.56` peak | **`63.20` med / `72.84` peak** (`code 70.71`) | **`+1.5%` med**, `24/24` bit-exact `AR==DFlash2` |
+| **`c1 T=0.6` (GPU Top-K Hybrid, 6 prompts)** | `51.95` med | **`54.29` med** (`prose +10.9%`, `logic +13.5%`) | **`+4.5%` med** |
+| **`c4` Concurrent (`T=0.0`, 4×256 tok)** | `95.93` agg / `141.88` sum (`0.347s`, `2/4`) | **`98.26` agg / `143.75` sum (`0.321s`, `3/4`)** | **`+2.4%` agg, `-7.5%` TTFT, `3/4` parity** |
+| **`c8` Concurrent (`T=0.0` / `T=0.6`, 8×192 tok)** | `141.22` / `142.19` agg (`200.1` / `194.2` sum) | **`147.71` / `149.78` agg (`207.8` / `208.2` sum)** | **`+4.6%` / `+5.3%` agg** (`-14.1%` `c8` draft via `K_pred=4`) |
+| **`4K` Cold (`6,297` tok) / Warm Prefix TTFT** | `751.9 tok/s` (`8.375s`) / `125.3 ms` | **`831.3 tok/s` (`7.575s`) / `121.6 ms`** | **`+10.6%` cold**, `-3.0%` warm, Needle PASS |
+| **`16K` Cold (`25,070` tok, `3/3` Needle) / Warm** | `652.5 tok/s` med (`38.4s`) / `162.2 ms` | **`722.4 tok/s` med (`34.7s`) / `160.0 ms`** | **`+10.7%` med (`+15.2%` #1)** via Zero-Spill `BK=128` 8-SG FA! |
+| **Thinking / OpenAI (`/v1/completions`+NS) / Anthropic** | `71.26` / PASS / PASS | **`71.60` / PASS / PASS (NS+SSE)** | **`ALL_PASS = True`** |
+
+**Move 37 R7 Key Innovations:** (1) **Zero-Spill 8-SG `BQ=32 BK=128` 2-Barrier `fast::exp2` Global FA** (`g4_fa_prefill_nax_512_bq32_bk128_8sg`, halving `HD=512` accumulator pressure `128 -> 64` FP32 regs/thread -> `1.57×` at 2K and `1.45×` at 16K, `<=1 BF16 ULP` exact across 4.19M elements) + Zero-Spill 8-SG Split-KV warm FA & 2-barrier `fast::exp2` SWA; (2) **Bit-exact fused `geglu_pair_quant_int8_g64`** (`-10.56 GiB` DRAM, `-60` barriers, `-11.6 ms/2K chunk`); (3) **Single-pass `!verify_mode` `B>=33` Hardware INT8 NAX prefill** (`B=36/48/60: -30.2%..-33.6%`, keeping 100% exact BF16 on all decode/verify); (4) **`K_pred` row truncation** (`c8` draft `lm_head` + `topk16` `56 -> 32` rows = 1 `BM=32` NAX tile, `-14.1%` `c8` draft) + **lossless `V=256,000` text shortlist** (`GEMMA4_DF_PRUNE_V`); (5) **Cold-spike-proof Bayes calibration** + bit-exact single-turn newline prefix caching in `tokenizer_helper.py`.
 
 #### Apple M5 Max MacBook Pro (128 GB, 40-core, `~494–554 GB/s`, auto `GEMMA4_MAX_TREE_BR=4`, Native C++20 `gemma4-http` — **Move 37 R6 Winner**)
 

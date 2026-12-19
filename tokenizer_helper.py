@@ -46,6 +46,7 @@ def main():
             ids = tok.encode(text, add_special_tokens=False)
         put_lru(full_cache, text, ids)
         if len(ids) >= 256:
+            cached_turn = False
             for sep, keep in [("<turn|>\n<|turn>", "<turn|>\n"), ("<end_of_turn>\n<start_of_turn>", "<end_of_turn>\n")]:
                 sp = text.rfind(sep)
                 if sp > 0:
@@ -54,7 +55,19 @@ def main():
                         p_ids = tok.encode(p_str, add_special_tokens=False)
                         if len(p_ids) <= len(ids) and ids[:len(p_ids)] == p_ids:
                             put_lru(pref_cache, p_str, p_ids)
+                            cached_turn = True
+                    else:
+                        cached_turn = True
                     break
+            if not cached_turn and len(text) > 1024:
+                sp = text.rfind("\n", 0, len(text) - 160)
+                if sp > 512:
+                    p_str = text[:sp + 1]
+                    if p_str not in pref_cache:
+                        p_ids = tok.encode(p_str, add_special_tokens=False)
+                        tail_ids = tok.encode(text[sp + 1:], add_special_tokens=False)
+                        if p_ids + tail_ids == ids:
+                            put_lru(pref_cache, p_str, p_ids)
         return ids
 
     sys.stdout.write("READY\n")
