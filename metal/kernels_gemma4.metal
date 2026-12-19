@@ -4889,9 +4889,10 @@ kernel void dflash2_sdpa_256_blk(
 
     float4 q0 = float4(0.0f), q1 = float4(0.0f);
     if (qb < p.q_len) {
+        float sc2 = p.scale * 1.4426950408889634f;
         device const bfloat4* qp = (device const bfloat4*)(q_noise + ((uint64_t)qb * 32u + h) * 256u);
-        q0 = float4(qp[lane * 2u + 0u]) * p.scale;
-        q1 = float4(qp[lane * 2u + 1u]) * p.scale;
+        q0 = float4(qp[lane * 2u + 0u]) * sc2;
+        q1 = float4(qp[lane * 2u + 1u]) * sc2;
     }
 
     uint total_end = p.ctx_end + p.q_len;
@@ -4920,7 +4921,7 @@ kernel void dflash2_sdpa_256_blk(
                 threadgroup const bfloat4* kp = (threadgroup const bfloat4*)(&smK[t][0]);
                 float sc = simd_sum(dot(q0, float4(kp[lane * 2u + 0u])) + dot(q1, float4(kp[lane * 2u + 1u])));
                 float mn = max(m, sc);
-                float a = (m == -INFINITY) ? 0.0f : exp(m - mn), be = exp(sc - mn);
+                float a = (m == -INFINITY) ? 0.0f : metal::fast::exp2(m - mn), be = metal::fast::exp2(sc - mn);
                 l = l * a + be; m = mn;
                 threadgroup const bfloat4* vp = (threadgroup const bfloat4*)(&smV[t][0]);
                 o0 = o0 * a + float4(vp[lane * 2u + 0u]) * be;
@@ -4942,7 +4943,7 @@ kernel void dflash2_sdpa_256_blk(
             threadgroup const bfloat4* kp = (threadgroup const bfloat4*)(&smK[t][0]);
             float sc = simd_sum(dot(q0, float4(kp[lane * 2u + 0u])) + dot(q1, float4(kp[lane * 2u + 1u])));
             float mn = max(m, sc);
-            float a = (m == -INFINITY) ? 0.0f : exp(m - mn), be = exp(sc - mn);
+            float a = (m == -INFINITY) ? 0.0f : metal::fast::exp2(m - mn), be = metal::fast::exp2(sc - mn);
             l = l * a + be; m = mn;
             threadgroup const bfloat4* vp = (threadgroup const bfloat4*)(&smV[t][0]);
             o0 = o0 * a + float4(vp[lane * 2u + 0u]) * be;
@@ -4980,9 +4981,10 @@ kernel void dflash2_sdpa_256_blk_batch(
 
     float4 q0 = float4(0.0f), q1 = float4(0.0f);
     if (qb < p.block_size) {
+        float sc2 = p.scale * 1.4426950408889634f;
         device const bfloat4* qp = (device const bfloat4*)(q_noise + ((uint64_t)(blk_base + qb) * 32u + h) * 256u);
-        q0 = float4(qp[lane * 2u + 0u]) * p.scale;
-        q1 = float4(qp[lane * 2u + 1u]) * p.scale;
+        q0 = float4(qp[lane * 2u + 0u]) * sc2;
+        q1 = float4(qp[lane * 2u + 1u]) * sc2;
     }
 
     uint total_end = ctx_end + p.block_size;
@@ -5011,7 +5013,7 @@ kernel void dflash2_sdpa_256_blk_batch(
                 threadgroup const bfloat4* kp = (threadgroup const bfloat4*)(&smK[t][0]);
                 float sc = simd_sum(dot(q0, float4(kp[lane * 2u + 0u])) + dot(q1, float4(kp[lane * 2u + 1u])));
                 float mn = max(m, sc);
-                float a = (m == -INFINITY) ? 0.0f : exp(m - mn), be = exp(sc - mn);
+                float a = (m == -INFINITY) ? 0.0f : metal::fast::exp2(m - mn), be = metal::fast::exp2(sc - mn);
                 l = l * a + be; m = mn;
                 threadgroup const bfloat4* vp = (threadgroup const bfloat4*)(&smV[t][0]);
                 o0 = o0 * a + float4(vp[lane * 2u + 0u]) * be;
@@ -5034,7 +5036,7 @@ kernel void dflash2_sdpa_256_blk_batch(
             threadgroup const bfloat4* kp = (threadgroup const bfloat4*)(&smK[t][0]);
             float sc = simd_sum(dot(q0, float4(kp[lane * 2u + 0u])) + dot(q1, float4(kp[lane * 2u + 1u])));
             float mn = max(m, sc);
-            float a = (m == -INFINITY) ? 0.0f : exp(m - mn), be = exp(sc - mn);
+            float a = (m == -INFINITY) ? 0.0f : metal::fast::exp2(m - mn), be = metal::fast::exp2(sc - mn);
             l = l * a + be; m = mn;
             threadgroup const bfloat4* vp = (threadgroup const bfloat4*)(&smV[t][0]);
             o0 = o0 * a + float4(vp[lane * 2u + 0u]) * be;
@@ -5704,4 +5706,293 @@ kernel void gemm_mlx8_int8_nax_128x64(
     threadgroup int8_t Ws[2 * 64 * 80];
     threadgroup bfloat Sb[2 * 64] __attribute__((aligned(16)));
     gemm_mlx8_int8_nax_staged_impl<128u, 8u>(Xq, Xs, Xsum_hi, Xsum_lo, W, S, Bi, aux, C, p, Ws, Sb, tgid, tid, sg, lane);
+}
+
+
+// ============================================================================
+// 13. Move 37 R5: Zero-RSS GPU Batched Top-K (1 <= K <= 64, oMLX PR #6203)
+//     & Exact FP32 Short-Context Tree Attention (4/4 AR == c1 == c4 Parity!)
+// ============================================================================
+struct TopkDynParams { uint32_t B, V, chunks, K; };
+
+kernel void topk_f32_stage1(
+    device const float* logits [[buffer(0)]],
+    device float* part_vals    [[buffer(1)]],
+    device int32_t* part_ids   [[buffer(2)]],
+    constant TopkDynParams& p  [[buffer(3)]],
+    uint2 tgid                 [[threadgroup_position_in_grid]],
+    uint tid                   [[thread_index_in_threadgroup]],
+    uint sg                    [[simdgroup_index_in_threadgroup]],
+    uint lane                  [[thread_index_in_simdgroup]]
+) {
+    uint chunk = tgid.x, b = tgid.y;
+    if (chunk >= p.chunks || b >= p.B) return;
+    uint start = chunk * 1024u, end = min(start + 1024u, p.V);
+    device const float* row = logits + (uint64_t)b * p.V;
+    float lv[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+    int32_t li[4] = {0, 0, 0, 0};
+    uint n_loc = 0u;
+    for (uint i = start + tid; i < end; i += 256u) {
+        float v = row[i]; int32_t idx = (int32_t)i;
+        uint pos = n_loc;
+        while (pos > 0u && v > lv[pos - 1u]) { lv[pos] = lv[pos - 1u]; li[pos] = li[pos - 1u]; --pos; }
+        lv[pos] = v; li[pos] = idx; ++n_loc;
+    }
+    uint ptr = 0u;
+    threadgroup float sv[8];
+    threadgroup int32_t si[8];
+    uint64_t base = ((uint64_t)b * p.chunks + chunk) * p.K;
+    for (uint k = 0u; k < p.K; ++k) {
+        float mv = (ptr < n_loc) ? lv[ptr] : -INFINITY;
+        int32_t mi = (ptr < n_loc) ? li[ptr] : 0;
+        for (uint off = 16u; off > 0u; off >>= 1) {
+            float ov = simd_shuffle_down(mv, off); int32_t oi = simd_shuffle_down(mi, off);
+            if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; }
+        }
+        if (lane == 0u) { sv[sg] = mv; si[sg] = mi; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            mv = (lane < 8u) ? sv[lane] : -INFINITY;
+            mi = (lane < 8u) ? si[lane] : 0;
+            for (uint off = 4u; off > 0u; off >>= 1) {
+                float ov = simd_shuffle_down(mv, off); int32_t oi = simd_shuffle_down(mi, off);
+                if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; }
+            }
+            if (lane == 0u) { part_vals[base + k] = mv; part_ids[base + k] = mi; sv[0] = mv; si[0] = mi; }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (ptr < n_loc && li[ptr] == si[0]) ++ptr;
+    }
+}
+
+kernel void topk_f32_stage2(
+    device const float* part_vals  [[buffer(0)]],
+    device const int32_t* part_ids [[buffer(1)]],
+    device float* out_vals         [[buffer(2)]],
+    device int32_t* out_ids        [[buffer(3)]],
+    device int32_t* argmax_out     [[buffer(4)]],
+    constant TopkDynParams& p      [[buffer(5)]],
+    uint tgid                      [[threadgroup_position_in_grid]],
+    uint tid                       [[thread_index_in_threadgroup]],
+    uint sg                        [[simdgroup_index_in_threadgroup]],
+    uint lane                      [[thread_index_in_simdgroup]]
+) {
+    uint b = tgid;
+    if (b >= p.B) return;
+    uint total = p.chunks * p.K;
+    device const float* pv = part_vals + (uint64_t)b * total;
+    device const int32_t* pi = part_ids + (uint64_t)b * total;
+
+    float lv[8];
+    int32_t li[8];
+    #pragma clang loop unroll(full)
+    for (uint u = 0u; u < 8u; ++u) { lv[u] = -INFINITY; li[u] = 0; }
+    for (uint i = tid; i < total; i += 256u) {
+        float v = pv[i]; int32_t id = pi[i];
+        if (v > lv[7] || (v == lv[7] && id < li[7])) {
+            uint pos = 7u;
+            while (pos > 0u && (v > lv[pos - 1u] || (v == lv[pos - 1u] && id < li[pos - 1u]))) {
+                lv[pos] = lv[pos - 1u]; li[pos] = li[pos - 1u]; --pos;
+            }
+            lv[pos] = v; li[pos] = id;
+        }
+    }
+
+    uint ptr = 0u;
+    float ceil_v = INFINITY;
+    int32_t ceil_i = -1;
+    threadgroup float sv[8];
+    threadgroup int32_t si[8];
+    uint64_t obase = (uint64_t)b * p.K;
+    for (uint k = 0u; k < p.K; ++k) {
+        if (ptr == 8u) {
+            #pragma clang loop unroll(full)
+            for (uint u = 0u; u < 8u; ++u) { lv[u] = -INFINITY; li[u] = 0; }
+            for (uint i = tid; i < total; i += 256u) {
+                float v = pv[i]; int32_t id = pi[i];
+                if (v > ceil_v || (v == ceil_v && id <= ceil_i)) continue;
+                if (v > lv[7] || (v == lv[7] && id < li[7])) {
+                    uint pos = 7u;
+                    while (pos > 0u && (v > lv[pos - 1u] || (v == lv[pos - 1u] && id < li[pos - 1u]))) {
+                        lv[pos] = lv[pos - 1u]; li[pos] = li[pos - 1u]; --pos;
+                    }
+                    lv[pos] = v; li[pos] = id;
+                }
+            }
+            ptr = 0u;
+        }
+        float mv = lv[ptr];
+        int32_t mi = li[ptr];
+        for (uint off = 16u; off > 0u; off >>= 1) {
+            float ov = simd_shuffle_down(mv, off); int32_t oi = simd_shuffle_down(mi, off);
+            if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; }
+        }
+        if (lane == 0u) { sv[sg] = mv; si[sg] = mi; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            mv = (lane < 8u) ? sv[lane] : -INFINITY;
+            mi = (lane < 8u) ? si[lane] : 0;
+            for (uint off = 4u; off > 0u; off >>= 1) {
+                float ov = simd_shuffle_down(mv, off); int32_t oi = simd_shuffle_down(mi, off);
+                if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; }
+            }
+            if (lane == 0u) {
+                out_vals[obase + k] = mv;
+                out_ids[obase + k] = mi;
+                if (k == 0u) argmax_out[b] = mi;
+                sv[0] = mv; si[0] = mi;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        ceil_v = sv[0]; ceil_i = si[0];
+        if (ptr < 8u && li[ptr] == ceil_i) ++ptr;
+    }
+}
+
+// Exact FP32 Tree Decode SDPA for SWA (HD=256) matching g4_swa_decode_256 bit-for-bit!
+// Grid = (32, B_tot), TG = (256)
+kernel void g4_swa_decode_256_tree(
+    device const bfloat* q_in      [[buffer(0)]],
+    device const bfloat* k_ring    [[buffer(1)]],
+    device const bfloat* v_ring    [[buffer(2)]],
+    device const bfloat* tree_k    [[buffer(3)]],
+    device const bfloat* tree_v    [[buffer(4)]],
+    device bfloat* out             [[buffer(5)]],
+    constant G4SwaAttnParams& p    [[buffer(6)]],
+    uint2 tgid                     [[threadgroup_position_in_grid]],
+    uint sg                        [[simdgroup_index_in_threadgroup]],
+    uint lane                      [[thread_index_in_simdgroup]]
+) {
+    uint h = tgid.x, b = tgid.y;
+    if (h >= p.q_heads || b >= p.B) return;
+    uint br = b >> 3, k_in_br = b & 7u;
+    uint kvh = h / (p.q_heads / p.kv_heads);
+    uint kv_end = p.start_pos + k_in_br + 1u;
+    uint kv_start = (kv_end > p.window) ? (kv_end - p.window) : 0u;
+    uint mask = p.ring_cap - 1u;
+
+    device const bfloat4* qp = (device const bfloat4*)(q_in + ((uint64_t)b * p.q_heads + h) * 256u);
+    float4 q0 = float4(qp[lane * 2u + 0u]);
+    float4 q1 = float4(qp[lane * 2u + 1u]);
+
+    device const bfloat* kb = k_ring + (uint64_t)p.slot * p.slot_stride + (uint64_t)kvh * p.ring_cap * 256u;
+    device const bfloat* vb = v_ring + (uint64_t)p.slot * p.slot_stride + (uint64_t)kvh * p.ring_cap * 256u;
+    uint64_t tbase = (br > 0u) ? (((uint64_t)(br - 1u) * p.kv_heads + kvh) * 8u * 256u) : 0ull;
+
+    float m = -INFINITY, l = 0.0f;
+    float4 o0 = float4(0.0f), o1 = float4(0.0f);
+    for (uint pos = kv_start + sg; pos < kv_end; pos += 8u) {
+        device const bfloat4* kp;
+        device const bfloat4* vp;
+        if (br == 0u || pos < p.start_pos) {
+            uint rp = pos & mask;
+            kp = (device const bfloat4*)(kb + (uint64_t)rp * 256u);
+            vp = (device const bfloat4*)(vb + (uint64_t)rp * 256u);
+        } else {
+            uint64_t toff = tbase + (uint64_t)(pos - p.start_pos) * 256u;
+            kp = (device const bfloat4*)(tree_k + toff);
+            vp = (device const bfloat4*)(tree_v + toff);
+        }
+        float sc = simd_sum(dot(q0, float4(kp[lane * 2u + 0u])) + dot(q1, float4(kp[lane * 2u + 1u])));
+        float mn = max(m, sc);
+        float a = (m == -INFINITY) ? 0.0f : exp(m - mn), be = exp(sc - mn);
+        l = l * a + be; m = mn;
+        o0 = o0 * a + float4(vp[lane * 2u + 0u]) * be;
+        o1 = o1 * a + float4(vp[lane * 2u + 1u]) * be;
+    }
+    threadgroup float tg_m[8], tg_l[8];
+    threadgroup float4 tg_o0[8][32], tg_o1[8][32];
+    if (lane == 0u) { tg_m[sg] = m; tg_l[sg] = l; }
+    tg_o0[sg][lane] = o0; tg_o1[sg][lane] = o1;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float gm = -INFINITY;
+        for (uint s = 0u; s < 8u; ++s) gm = max(gm, tg_m[s]);
+        float gl = 0.0f; float4 go0 = float4(0.0f), go1 = float4(0.0f);
+        for (uint s = 0u; s < 8u; ++s) {
+            if (tg_m[s] > -INFINITY) {
+                float w = exp(tg_m[s] - gm);
+                gl += tg_l[s] * w; go0 += tg_o0[s][lane] * w; go1 += tg_o1[s][lane] * w;
+            }
+        }
+        float inv_l = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
+        device bfloat4* dst = (device bfloat4*)(out + ((uint64_t)b * p.q_heads + h) * 256u);
+        dst[lane * 2u + 0u] = bfloat4(go0 * inv_l);
+        dst[lane * 2u + 1u] = bfloat4(go1 * inv_l);
+    }
+}
+
+// Exact FP32 Tree Decode SDPA for Global FA (HD=512) matching g4_fa_decode_512 bit-for-bit!
+// Grid = (32, B_tot), TG = (256)
+kernel void g4_fa_decode_512_tree(
+    device const bfloat* q_in      [[buffer(0)]],
+    device const bfloat* k_cache   [[buffer(1)]],
+    device const bfloat* v_cache   [[buffer(2)]],
+    device const bfloat* tree_k    [[buffer(3)]],
+    device const bfloat* tree_v    [[buffer(4)]],
+    device bfloat* out             [[buffer(5)]],
+    constant G4FaAttnParams& p     [[buffer(6)]],
+    uint2 tgid                     [[threadgroup_position_in_grid]],
+    uint sg                        [[simdgroup_index_in_threadgroup]],
+    uint lane                      [[thread_index_in_simdgroup]]
+) {
+    uint h = tgid.x, b = tgid.y;
+    if (h >= p.q_heads || b >= p.B) return;
+    uint br = b >> 3, k_in_br = b & 7u;
+    uint kvh = h / (p.q_heads / p.kv_heads);
+    uint kv_end = p.start_pos + k_in_br + 1u;
+
+    device const bfloat4* qp = (device const bfloat4*)(q_in + ((uint64_t)b * p.q_heads + h) * 512u);
+    float4 q0 = float4(qp[lane * 4u + 0u]), q1 = float4(qp[lane * 4u + 1u]);
+    float4 q2 = float4(qp[lane * 4u + 2u]), q3 = float4(qp[lane * 4u + 3u]);
+
+    device const bfloat* kb = k_cache + (uint64_t)p.slot * p.slot_stride + (uint64_t)kvh * p.max_ctx * 512u;
+    device const bfloat* vb = v_cache + (uint64_t)p.slot * p.slot_stride + (uint64_t)kvh * p.max_ctx * 512u;
+    uint64_t tbase = (br > 0u) ? (((uint64_t)(br - 1u) * p.kv_heads + kvh) * 8u * 512u) : 0ull;
+
+    float m = -INFINITY, l = 0.0f;
+    float4 o0 = float4(0.0f), o1 = float4(0.0f), o2 = float4(0.0f), o3 = float4(0.0f);
+    for (uint pos = sg; pos < kv_end; pos += 8u) {
+        device const bfloat4* kp;
+        device const bfloat4* vp;
+        if (br == 0u || pos < p.start_pos) {
+            kp = (device const bfloat4*)(kb + (uint64_t)pos * 512u);
+            vp = (device const bfloat4*)(vb + (uint64_t)pos * 512u);
+        } else {
+            uint64_t toff = tbase + (uint64_t)(pos - p.start_pos) * 512u;
+            kp = (device const bfloat4*)(tree_k + toff);
+            vp = (device const bfloat4*)(tree_v + toff);
+        }
+        float sc = simd_sum(dot(q0, float4(kp[lane * 4u + 0u])) + dot(q1, float4(kp[lane * 4u + 1u]))
+                          + dot(q2, float4(kp[lane * 4u + 2u])) + dot(q3, float4(kp[lane * 4u + 3u])));
+        float mn = max(m, sc);
+        float a = (m == -INFINITY) ? 0.0f : exp(m - mn), be = exp(sc - mn);
+        l = l * a + be; m = mn;
+        o0 = o0 * a + float4(vp[lane * 4u + 0u]) * be;
+        o1 = o1 * a + float4(vp[lane * 4u + 1u]) * be;
+        o2 = o2 * a + float4(vp[lane * 4u + 2u]) * be;
+        o3 = o3 * a + float4(vp[lane * 4u + 3u]) * be;
+    }
+    threadgroup float tg_m[8], tg_l[8];
+    threadgroup float4 tg_o0[8][32], tg_o1[8][32], tg_o2[8][32], tg_o3[8][32];
+    if (lane == 0u) { tg_m[sg] = m; tg_l[sg] = l; }
+    tg_o0[sg][lane] = o0; tg_o1[sg][lane] = o1; tg_o2[sg][lane] = o2; tg_o3[sg][lane] = o3;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float gm = -INFINITY;
+        for (uint s = 0u; s < 8u; ++s) gm = max(gm, tg_m[s]);
+        float gl = 0.0f; float4 go0 = float4(0.0f), go1 = float4(0.0f), go2 = float4(0.0f), go3 = float4(0.0f);
+        for (uint s = 0u; s < 8u; ++s) {
+            if (tg_m[s] > -INFINITY) {
+                float w = exp(tg_m[s] - gm);
+                gl += tg_l[s] * w;
+                go0 += tg_o0[s][lane] * w; go1 += tg_o1[s][lane] * w;
+                go2 += tg_o2[s][lane] * w; go3 += tg_o3[s][lane] * w;
+            }
+        }
+        float inv_l = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
+        device bfloat4* dst = (device bfloat4*)(out + ((uint64_t)b * p.q_heads + h) * 512u);
+        dst[lane * 4u + 0u] = bfloat4(go0 * inv_l); dst[lane * 4u + 1u] = bfloat4(go1 * inv_l);
+        dst[lane * 4u + 2u] = bfloat4(go2 * inv_l); dst[lane * 4u + 3u] = bfloat4(go3 * inv_l);
+    }
 }

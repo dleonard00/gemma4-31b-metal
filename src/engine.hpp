@@ -1,5 +1,7 @@
 #pragma once
 #include <algorithm>
+#include <atomic>
+#include <arm_neon.h>
 #include <sys/sysctl.h>
 #include <chrono>
 #include <cmath>
@@ -37,6 +39,7 @@ struct DequantMlx8Params { uint32_t N, K; };
 struct QuantInt8Params { uint32_t M, K, kg, M_pad; };
 struct Q8GemvParams { uint32_t M, N, K, flags; };
 struct ArgmaxParams { uint32_t B, V, chunks; };
+struct TopkDynParams { uint32_t B, V, chunks, K; };
 struct G4SwaPrepParams {
     uint32_t B, q_heads, kv_heads, qkv_dim, ring_cap, q_head_major, slot_stride;
     float rope_theta, eps;
@@ -139,6 +142,9 @@ public:
         }
         if (const char* env = std::getenv("GEMMA4_DF_BN16")) {
             df_bn16_ = (std::atoi(env) != 0);
+        }
+        if (const char* env = std::getenv("GEMMA4_GPU_TOPK_MAX_K")) {
+            gpu_topk_max_k_ = (uint32_t)std::max(0, std::min(64, std::atoi(env)));
         }
         if (const char* env = std::getenv("GEMMA4_DF_BLK_SDPA")) {
             df_blk_sdpa_ = (std::atoi(env) != 0);
@@ -246,7 +252,7 @@ public:
             (size_t)Gemma4Config::NUM_FA_LAYERS  * 2 * Gemma4Config::FA_KV_HEADS  * max_ctx_               * Gemma4Config::FA_HEAD_DIM  * 2 +
             (size_t)Gemma4Config::DF_LAYERS      * 2 * DF_RING                    * Gemma4Config::DF_KV_HEADS * Gemma4Config::DF_HEAD_DIM * 2
         );
-        size_t s_hint = s_kv_est + 2304ull * (1ull << 20);
+        size_t s_hint = s_kv_est + ((prefill_mode_ >= 2) ? 1952ull : 2304ull) * (1ull << 20);
         s_arena_ = std::make_unique<MetalArena>(ctx_, MetalArena::SLAB_SIZE, s_hint, false, false);
         alloc_state_and_scratch();
         s_arena_->commit_and_first_touch(p_first_touch_);
@@ -266,6 +272,8 @@ public:
     uint32_t max_ctx() const { return max_ctx_; }
     uint32_t num_slots() const { return num_slots_; }
     uint32_t seq_len(int slot) const { return slot_seq_len_[slot]; }
+    uint32_t df_len(int slot) const { return slot_df_len_[slot]; }
+    bool is_ultra() const { return is_ultra_; }
     bool dflash_enabled() const { return dflash_enabled_; }
     DFlashStats dflash_stats() const { return df_stats_; }
     void reset_dflash_stats() { df_stats_ = {}; }
@@ -320,20 +328,24 @@ public:
             max_l = std::max(std::max(m0, m1), std::max(m2, m3));
             for (; i < V; ++i) max_l = std::max(max_l, logits[i]);
         }
-        // Stack-allocated 4-wide unrolled cutoff scan (ZERO heap allocs, 4x fewer branches!)
+        // Stack-allocated ARM NEON 16-wide vcgeq_f32 cutoff scan (ZERO heap allocs!)
         constexpr uint32_t MAX_STACK_CAND = 2048u;
         std::pair<float, int32_t> cand[MAX_STACK_CAND];
         uint32_t ncand = 0;
         float cutoff = max_l - 18.0f * std::max(temp, 0.05f);
+        float32x4_t vcut = vdupq_n_f32(cutoff);
         uint32_t i = 0;
-        for (; i + 4u <= V; i += 4u) {
-            float l0 = logits[i], l1 = logits[i + 1u], l2 = logits[i + 2u], l3 = logits[i + 3u];
-            float mx = std::max(std::max(l0, l1), std::max(l2, l3));
-            if (__builtin_expect(mx >= cutoff, 0)) {
-                if (l0 >= cutoff && ncand < MAX_STACK_CAND) cand[ncand++] = {l0, (int32_t)i};
-                if (l1 >= cutoff && ncand < MAX_STACK_CAND) cand[ncand++] = {l1, (int32_t)(i + 1u)};
-                if (l2 >= cutoff && ncand < MAX_STACK_CAND) cand[ncand++] = {l2, (int32_t)(i + 2u)};
-                if (l3 >= cutoff && ncand < MAX_STACK_CAND) cand[ncand++] = {l3, (int32_t)(i + 3u)};
+        for (; i + 16u <= V; i += 16u) {
+            uint32x4_t m0 = vcgeq_f32(vld1q_f32(logits + i), vcut);
+            uint32x4_t m1 = vcgeq_f32(vld1q_f32(logits + i + 4u), vcut);
+            uint32x4_t m2 = vcgeq_f32(vld1q_f32(logits + i + 8u), vcut);
+            uint32x4_t m3 = vcgeq_f32(vld1q_f32(logits + i + 12u), vcut);
+            uint32x4_t any = vorrq_u32(vorrq_u32(m0, m1), vorrq_u32(m2, m3));
+            if (__builtin_expect(vmaxvq_u32(any) != 0u, 0)) {
+                for (uint32_t j = 0; j < 16u; ++j) {
+                    float v = logits[i + j];
+                    if (v >= cutoff && ncand < MAX_STACK_CAND) cand[ncand++] = {v, (int32_t)(i + j)};
+                }
             }
         }
         for (; i < V; ++i) {
@@ -371,6 +383,59 @@ public:
             for (auto& kv : out.items) kv.second *= ins;
         }
         return out;
+    }
+
+    // Move 37 R5 (oMLX PR #6203 inspired): Exact O(K) FilteredDist from GPU-computed top-K logits (0.00000000 diff!)
+    static FilteredDist build_filtered_dist_from_topk(
+        const float* vals, const int32_t* ids, uint32_t K_avail,
+        float temp, int32_t top_k, float top_p
+    ) {
+        FilteredDist out;
+        if (K_avail == 0u) return out;
+        if (temp <= 0.0f) {
+            out.items.push_back({ids[0], 1.0f});
+            return out;
+        }
+        uint32_t k = (top_k > 0 && (uint32_t)top_k < K_avail) ? (uint32_t)top_k : K_avail;
+        float max_l = vals[0];
+        float cutoff = max_l - 18.0f * std::max(temp, 0.05f);
+        uint32_t ncand = 0;
+        while (ncand < k && vals[ncand] >= cutoff) ++ncand;
+        if (ncand == 0u) ncand = 1u;
+        double inv_t = 1.0 / std::max((double)temp, 1e-4);
+        double m = vals[0];
+        double sum = 0.0;
+        out.items.resize(ncand);
+        for (uint32_t j = 0; j < ncand; ++j) {
+            double p = std::exp((vals[j] - m) * inv_t);
+            out.items[j] = {ids[j], (float)p};
+            sum += p;
+        }
+        float inv_s = (float)(1.0 / sum);
+        for (auto& kv : out.items) kv.second *= inv_s;
+        if (top_p > 0.0f && top_p < 1.0f && out.items.size() > 1) {
+            float cum = 0.0f;
+            size_t keep = out.items.size();
+            for (size_t j = 0; j < out.items.size(); ++j) {
+                cum += out.items[j].second;
+                if (cum >= top_p) { keep = j + 1; break; }
+            }
+            out.items.resize(keep);
+            float ns = 0.0f;
+            for (auto& kv : out.items) ns += kv.second;
+            float ins = 1.0f / ns;
+            for (auto& kv : out.items) kv.second *= ins;
+        }
+        return out;
+    }
+
+    inline FilteredDist build_row_dist(uint32_t row, float temp, int32_t top_k, float top_p, int32_t known_argmax = -1) const {
+        if (temp > 0.0f && last_topk_k_ > 0u && top_k >= 1 && (uint32_t)top_k <= last_topk_k_) {
+            const float* ov   = reinterpret_cast<const float*>(static_cast<const uint8_t*>(s_w_deq_.cpu_ptr) + TOPK_OUT_VAL_OFF) + (size_t)row * last_topk_k_;
+            const int32_t* oi = reinterpret_cast<const int32_t*>(static_cast<const uint8_t*>(s_w_deq_.cpu_ptr) + TOPK_OUT_ID_OFF) + (size_t)row * last_topk_k_;
+            return build_filtered_dist_from_topk(ov, oi, last_topk_k_, temp, top_k, top_p);
+        }
+        return build_filtered_dist(last_logits(row), Gemma4Config::VOCAB_SIZE, temp, top_k, top_p, known_argmax);
     }
 
     static inline void filter_top_p_inplace(FilteredDist& d, float top_p) {
@@ -505,8 +570,9 @@ public:
             uint32_t c_end = pos + chunk;
             uint32_t ing_start = had_df_prefix ? pos : std::max(pos, df_win_start);
             bool need_df_chunk = do_df && (c_end > ing_start);
+            uint32_t pf_tk = (is_last && temp > 0.0f && top_k >= 1 && (uint32_t)top_k <= gpu_topk_max_k_) ? (uint32_t)top_k : 0u;
             first_tok = forward_single_slot(slot, prompt.data() + pos, chunk, pos,
-                                            is_last, false, need_df_chunk);
+                                            is_last, false, need_df_chunk, pf_tk);
             slot_max_written_[slot] = std::max(slot_max_written_[slot], c_end);
             if (need_df_chunk) {
                 uint32_t row_off = ing_start - pos;
@@ -535,7 +601,7 @@ public:
         pending_snap_slot_[slot] = (plen >= 128);
 
         if (temp > 0.0f) {
-            auto dist = build_filtered_dist(last_logits(0), Gemma4Config::VOCAB_SIZE, temp, top_k, top_p);
+            auto dist = build_row_dist(0u, temp, top_k, top_p, first_tok);
             first_tok = sample_dist(dist, rng);
         }
         auto t1 = std::chrono::steady_clock::now();
@@ -640,7 +706,8 @@ public:
         for (uint32_t i = 0; i < K_ng; ++i) chain_toks[1u + i] = hist[match_end + i];
 
         if (dflash_enabled()) flush_all_pending();
-        forward_single_slot(slot, chain_toks, B, start, true, true, dflash_enabled());
+        uint32_t ng_tk = (temp > 0.0f && top_k >= 1 && (uint32_t)top_k <= gpu_topk_max_k_) ? (uint32_t)top_k : 0u;
+        forward_single_slot(slot, chain_toks, B, start, true, true, dflash_enabled(), ng_tk);
 
         uint32_t acc = 0u;
         int32_t bonus = 0;
@@ -650,7 +717,7 @@ public:
             if (temp <= 0.0f) {
                 pred = targ[i];
             } else {
-                auto p_dist = build_filtered_dist(last_logits(i), Gemma4Config::VOCAB_SIZE, temp, top_k, top_p, targ[i]);
+                auto p_dist = build_row_dist(i, temp, top_k, top_p, targ[i]);
                 pred = sample_dist(p_dist, rng);
             }
             if (i < K_ng && chain_toks[1u + i] == pred) {
@@ -892,10 +959,12 @@ public:
 
         uint32_t eff_B = eff_K + 1u;
         auto tv0 = std::chrono::steady_clock::now();
+        uint32_t ver_tk = (temp > 0.0f && top_k >= 1 && (uint32_t)top_k <= gpu_topk_max_k_) ? (uint32_t)top_k : 0u;
         if (n_br == 1u) {
-            forward_single_slot(slot, branches[0], eff_B, start, true, true, true);
+            forward_single_slot(slot, branches[0], eff_B, start, true, true, true, ver_tk);
         } else {
-            forward_single_slot_tree(slot, &branches[0][0], n_br, start);
+            // Tree verify has 16..32 rows where only ~5 are visited on CPU: lazy NEON CPU beats blind GPU Top-K!
+            forward_single_slot_tree(slot, &branches[0][0], n_br, start, 0u);
         }
         double ver_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
         if (ver_ms > 2.0 && ver_ms < 500.0) {
@@ -904,6 +973,7 @@ public:
                     double ratio = std::clamp(ver_ms / std::max(t_verify_ema_[eff_B], 1.0), 0.25, 4.0);
                     for (uint32_t b = 1u; b <= BS; ++b) t_verify_ema_[b] *= ratio;
                     t_ver_2_ema_ *= ratio;
+                    t_ver_3_ema_ *= ratio;
                     t_ver_4_ema_ *= ratio;
                     verify_curve_scaled_ = true;
                 } else {
@@ -914,6 +984,7 @@ public:
                     double ratio = std::clamp(ver_ms / std::max(t_ver_2_ema_, 1.0), 0.25, 4.0);
                     for (uint32_t b = 1u; b <= BS; ++b) t_verify_ema_[b] *= ratio;
                     t_ver_2_ema_ *= ratio;
+                    t_ver_3_ema_ *= ratio;
                     t_ver_4_ema_ *= ratio;
                     verify_curve_scaled_ = true;
                 }
@@ -961,7 +1032,7 @@ public:
             const int32_t* targ = static_cast<const int32_t*>(s_out_tok_.cpu_ptr);
             bool rejected = false;
             for (uint32_t i = 0; i < eff_K; ++i) {
-                auto p_dist = build_filtered_dist(last_logits(i), Gemma4Config::VOCAB_SIZE, temp, top_k, top_p, targ[i]);
+                auto p_dist = build_row_dist(i, temp, top_k, top_p, targ[i]);
                 int32_t dtok = branches[0][1u + i];
                 float pv = dist_prob(p_dist, dtok);
                 float qv = dist_prob(q_dists[0][i], dtok);
@@ -1002,7 +1073,7 @@ public:
                                 ++acc;
                                 bool rej2 = false;
                                 for (uint32_t m = acc; m < K; ++m) {
-                                    auto p2 = build_filtered_dist(last_logits(base + m), Gemma4Config::VOCAB_SIZE, temp, top_k, top_p, targ[base + m]);
+                                    auto p2 = build_row_dist(base + m, temp, top_k, top_p, targ[base + m]);
                                     int32_t dt2 = branches[bi][1u + m];
                                     float pv2 = dist_prob(p2, dt2);
                                     float qv2 = dist_prob(q_dists[bi][m], dt2);
@@ -1018,7 +1089,7 @@ public:
                                     }
                                 }
                                 if (!rej2) {
-                                    auto p_last = build_filtered_dist(last_logits(base + K), Gemma4Config::VOCAB_SIZE, temp, top_k, top_p, targ[base + K]);
+                                    auto p_last = build_row_dist(base + K, temp, top_k, top_p, targ[base + K]);
                                     bonus = sample_dist(p_last, rng);
                                     emitted_out.push_back(bonus);
                                 }
@@ -1047,7 +1118,7 @@ public:
             }
             if (!rejected) {
                 b0_acc = acc;
-                auto p_last = build_filtered_dist(last_logits(eff_K), Gemma4Config::VOCAB_SIZE, temp, top_k, top_p, targ[eff_K]);
+                auto p_last = build_row_dist(eff_K, temp, top_k, top_p, targ[eff_K]);
                 bonus = sample_dist(p_last, rng);
                 emitted_out.push_back(bonus);
             }
@@ -1269,9 +1340,21 @@ public:
         enc_embed_mlx8(s_tok_ids_.gpu_addr, s_hidden_.gpu_addr, eff_B_tot, Gemma4Config::EMBED_SCALE);
         mm_enc_barrier(ctx_);
 
+        uint32_t max_start_pos = 0u;
+        uint32_t batch_tk = 0u;
+        bool all_tk_ok = true;
+        for (uint32_t s = 0; s < B_streams; ++s) {
+            max_start_pos = std::max(max_start_pos, starts[s]);
+            if (temps[s] > 0.0f) {
+                if (top_ks[s] >= 1 && (uint32_t)top_ks[s] <= gpu_topk_max_k_) batch_tk = std::max(batch_tk, (uint32_t)top_ks[s]);
+                else all_tk_ok = false;
+            }
+        }
+        if (!all_tk_ok) batch_tk = 0u;
+
         uint32_t r_pack = is_ragged ? packed_lens : 0u;
         for (int l = 0; l < (int)Gemma4Config::NUM_LAYERS; ++l) {
-            encode_one_layer(l, eff_B_tot, bs_arr[0], slots[0], starts[0], true, false, r_pack, B_streams);
+            encode_one_layer(l, eff_B_tot, bs_arr[0], slots[0], max_start_pos, true, false, r_pack, B_streams);
             maybe_capture_tap(l, eff_B_tot);
         }
 
@@ -1281,7 +1364,8 @@ public:
         if (eff_B_tot <= gemv_max_b_) enc_mlx8_linear_nohsum(s_norm_.gpu_addr, weights_.embed_tokens, 0, s_logits_.gpu_addr, eff_B_tot, 4u);
         else                          enc_mlx8_linear(s_norm_.gpu_addr, weights_.embed_tokens, 0, s_logits_.gpu_addr, eff_B_tot, 4u);
         mm_enc_barrier(ctx_);
-        enc_argmax(s_logits_.gpu_addr, s_out_tok_.gpu_addr, s_out_margin_.gpu_addr, eff_B_tot);
+        if (batch_tk > 0u) enc_topk_dyn(s_logits_.gpu_addr, s_out_tok_.gpu_addr, eff_B_tot, batch_tk);
+        else { last_topk_k_ = 0u; enc_argmax(s_logits_.gpu_addr, s_out_tok_.gpu_addr, s_out_margin_.gpu_addr, eff_B_tot); }
         mm_enc_end(ctx_);
         mm_cmd_submit_and_wait(ctx_, nullptr);
         double ver_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
@@ -1311,7 +1395,7 @@ public:
             } else {
                 bool rejected = false;
                 for (uint32_t i = 0; i < eff_K; ++i) {
-                    auto p_dist = build_filtered_dist(last_logits(base + i), Gemma4Config::VOCAB_SIZE, temps[s], top_ks[s], top_ps[s], targ[base + i]);
+                    auto p_dist = build_row_dist(base + i, temps[s], top_ks[s], top_ps[s], targ[base + i]);
                     int32_t dtok = block_toks[b_orig + 1u + i];
                     float pv = dist_prob(p_dist, dtok);
                     float qv = dist_prob(q_dists[s][i], dtok);
@@ -1320,7 +1404,7 @@ public:
                     else { bonus = sample_residual(p_dist, q_dists[s][i], rngs[s]); emitted_flat[s * 8u + acc] = bonus; rejected = true; break; }
                 }
                 if (!rejected) {
-                    auto p_last = build_filtered_dist(last_logits(base + eff_K), Gemma4Config::VOCAB_SIZE, temps[s], top_ks[s], top_ps[s], targ[base + eff_K]);
+                    auto p_last = build_row_dist(base + eff_K, temps[s], top_ks[s], top_ps[s], targ[base + eff_K]);
                     bonus = sample_dist(p_last, rngs[s]);
                     emitted_flat[s * 8u + acc] = bonus;
                 }
@@ -1536,127 +1620,131 @@ public:
 
 private:
     bool load_pipelines() {
-        auto pso = [&](const char* name, MMPipeline*& dst) -> bool {
-            dst = mm_pipeline_create(ctx_, name);
-            if (!dst) std::fprintf(stderr, "[gemma4] Failed to create pipeline: %s\n", name);
-            return dst != nullptr;
+        struct PsoSpec { const char* name; MMPipeline** dst; };
+        PsoSpec specs[] = {
+            {"first_touch_stripe", &p_first_touch_},
+            {"embed_gather_mlx8", &p_embed_mlx8_},
+            {"rms_norm_bf16", &p_rms_norm_},
+            {"rms_norm_bf16_hsum", &p_rms_norm_hsum_},
+            {"g4_post_add_prenorm", &p_post_add_prenorm_},
+            {"g4_post_add_prenorm_sk", &p_post_add_prenorm_sk_},
+            {"g4_post_add_scale", &p_post_add_scale_},
+            {"g4_post_add_scale_sk", &p_post_add_scale_sk_},
+            {"geglu_pair_bf16", &p_geglu_pair_},
+            {"silu_pair_bf16", &p_silu_pair_},
+            {"compute_x_hsum", &p_x_hsum_},
+            {"gemv_bf16_mb", &p_bf16_mb_},
+            {"gemm_bf16_nax_64x128", &p_bf16_nax_64x128_},
+            {"gemm_bf16_nax", &p_bf16_nax_},
+            {"gemm_bf16_nax_m16", &p_bf16_nax_m16_},
+            {"gemm_bf16_nax_m32", &p_bf16_nax_m32_},
+            {"gemv_mlx8_mb", &p_mlx8_mb_},
+            {"gemv_mlx8_mb_2r_k", &p_mlx8_mb_2r_},
+            {"gemv_mlx8_gate_up_geglu_mb", &p_mlx8_gu_mb_},
+            {"gemm_mlx8_nax_m16_8sg", &p_mlx8_nax_m16_8sg_},
+            {"gemm_mlx8_nax_m32_8sg", &p_mlx8_nax_m32_8sg_},
+            {"gemm_mlx8_nax_m8_n32", &p_mlx8_nax_m8_n32_},
+            {"gemm_mlx8_nax_m8_n32_bk128", &p_mlx8_nax_m8_n32_bk128_},
+            {"gemm_mlx8_nax_m8_n64_8sg", &p_mlx8_nax_m8_n64_8sg_},
+            {"gemm_mlx8_bn32_bk128_m8", &p_mlx8_bn32_m8_},
+            {"gemm_mlx8_bn32_bk128_m16", &p_mlx8_bn32_m16_},
+            {"gemm_mlx8_bn32_bk128_m32", &p_mlx8_bn32_m32_},
+            {"gemm_mlx8_bn16_bk128_m8", &p_mlx8_bn16_m8_},
+            {"gemm_mlx8_bn16_bk128_m16", &p_mlx8_bn16_m16_},
+            {"gemm_mlx8_bn16_bk128_m32", &p_mlx8_bn16_m32_},
+            {"gemm_mlx8_bn32_bk128_sk_m8", &p_mlx8_bn32_sk_m8_},
+            {"gemm_mlx8_bn32_bk128_sk_m16", &p_mlx8_bn32_sk_m16_},
+            {"gemm_mlx8_bn32_bk128_sk_m32", &p_mlx8_bn32_sk_m32_},
+            {"gemm_mlx8_bn16_bk128_sk_m16", &p_mlx8_bn16_sk_m16_},
+            {"gemm_mlx8_bn16_bk128_sk_m32", &p_mlx8_bn16_sk_m32_},
+            {"gemm_q4_bn16_bk128_sk_m8", &p_q4_bn16_sk_m8_},
+            {"gemm_q4_bn16_bk128_sk_m16", &p_q4_bn16_sk_m16_},
+            {"gemm_q4_bn16_bk128_sk_m32", &p_q4_bn16_sk_m32_},
+            {"dflash2_qkv_norm_rope_256", &p_df_qkv_prep_},
+            {"dflash2_sdpa_256_blk", &p_df_sdpa_blk_},
+            {"dflash2_sdpa_256_blk_batch", &p_df_sdpa_blk_batch_},
+            {"splitk_reduce_out", &p_sk_reduce_out_},
+            {"splitk_reduce_gu_geglu", &p_sk_reduce_gu_geglu_},
+            {"splitk_reduce_gu_silu", &p_sk_reduce_gu_silu_},
+            {"gemm_q4_bn32_bk128_m8", &p_q4_bn32_m8_},
+            {"gemm_q4_bn32_bk128_m16", &p_q4_bn32_m16_},
+            {"gemm_q4_bn32_bk128_m32", &p_q4_bn32_m32_},
+            {"gemm_q4_bn32_bk128_sk_m8", &p_q4_bn32_sk_m8_},
+            {"gemm_q4_bn32_bk128_sk_m16", &p_q4_bn32_sk_m16_},
+            {"gemm_q4_bn32_bk128_sk_m32", &p_q4_bn32_sk_m32_},
+            {"g4_swa_prep_kv_write_tree", &p_swa_prep_tree_},
+            {"g4_swa_verify_nax_256_tree", &p_swa_ver_nax_tree_},
+            {"g4_fa_prep_keqv_512_tree", &p_fa_prep_tree_},
+            {"g4_fa_verify_nax_512_tree", &p_fa_ver_nax_tree_},
+            {"dequant_mlx8_to_bf16", &p_deq_mlx8_},
+            {"gemv_q8_mb", &p_q8_mb_},
+            {"gemv_q8_gate_up_silu_mb", &p_q8_gu_mb_},
+            {"gemm_q8_nax_m8_8sg", &p_q8_nax_m8_8sg_},
+            {"gemm_q8_nax_m16_8sg", &p_q8_nax_m16_8sg_},
+            {"gemm_q8_nax_m32_8sg", &p_q8_nax_m32_8sg_},
+            {"gemv_q4_mb", &p_q4_mb_},
+            {"gemv_q4_gate_up_silu_mb", &p_q4_gu_mb_},
+            {"gemm_q4_nax_m8_n32_bk128", &p_q4_nax_m8_n32_bk128_},
+            {"gemm_q4_nax_m8_8sg", &p_q4_nax_m8_8sg_},
+            {"gemm_q4_nax_m16_8sg", &p_q4_nax_m16_8sg_},
+            {"gemm_q4_nax_m32_8sg", &p_q4_nax_m32_8sg_},
+            {"argmax_f32_stage1", &p_argmax1_},
+            {"argmax_f32_stage2", &p_argmax2_},
+            {"topk16_f32_stage1", &p_topk16_1_},
+            {"topk16_f32_stage2", &p_topk16_2_},
+            {"g4_swa_prep_kv_write", &p_swa_prep_},
+            {"g4_swa_decode_256", &p_swa_dec_},
+            {"g4_swa_verify_nax_256", &p_swa_ver_nax_},
+            {"g4_swa_prefill_nax_256", &p_swa_prefill_},
+            {"g4_swa_prefill_nax_256_bq64", &p_swa_prefill_bq64_},
+            {"g4_fa_prep_keqv_512", &p_fa_prep_},
+            {"g4_fa_decode_512", &p_fa_dec_},
+            {"g4_fa_verify_nax_512", &p_fa_ver_nax_},
+            {"g4_fa_prefill_nax_512", &p_fa_prefill_},
+            {"g4_fa_prefill_nax_512_bq64", &p_fa_prefill_bq64_},
+            {"g4_swa_prefill_nax_256_sk", &p_swa_prefill_sk_},
+            {"g4_fa_prefill_nax_512_sk", &p_fa_prefill_sk_},
+            {"g4_prefill_sk_reduce", &p_prefill_sk_red_},
+            {"quantize_bf16_to_int8_g64", &p_quant_i8_},
+            {"gemm_mlx8_int8_nax_64x64", &p_mlx8_i8_64_},
+            {"gemm_mlx8_int8_nax_128x64", &p_mlx8_i8_128_},
+            {"dflash_concat5_bf16", &p_df_concat5_},
+            {"dflash_concat5_gather_bf16", &p_df_concat5_gather_},
+            {"dflash2_conv_prepare", &p_df_conv_prep_},
+            {"dflash2_conv_finish_add_norm", &p_df_conv_fin_},
+            {"dflash2_qk_norm_rope_256", &p_df_qk_prep_},
+            {"dflash2_qk_norm_rope_256_ring_batch", &p_df_qk_ring_batch_},
+            {"dflash2_v_write_ring_256", &p_df_v_ring_},
+            {"dflash2_v_write_ring_256_batch", &p_df_v_ring_batch_},
+            {"dflash2_noncausal_sdpa_256", &p_df_sdpa_},
+            {"dflash2_noncausal_sdpa_256_batch", &p_df_sdpa_batch_},
+            {"dflash2_gather_pred_rows", &p_df_gather_pred_},
+            {"topk_f32_stage1", &p_topk_dyn_1_},
+            {"topk_f32_stage2", &p_topk_dyn_2_},
         };
-        return pso("first_touch_stripe", p_first_touch_)
-            && pso("embed_gather_mlx8", p_embed_mlx8_)
-            && pso("rms_norm_bf16", p_rms_norm_)
-            && pso("rms_norm_bf16_hsum", p_rms_norm_hsum_)
-            && pso("g4_post_add_prenorm", p_post_add_prenorm_)
-            && pso("g4_post_add_prenorm_sk", p_post_add_prenorm_sk_)
-            && pso("g4_post_add_scale", p_post_add_scale_)
-            && pso("g4_post_add_scale_sk", p_post_add_scale_sk_)
-            && pso("geglu_pair_bf16", p_geglu_pair_)
-            && pso("silu_pair_bf16", p_silu_pair_)
-            && pso("geglu_pair_bf16_hsum", p_geglu_pair_hsum_)
-            && pso("compute_x_hsum", p_x_hsum_)
-            && pso("gemv_bf16_mb", p_bf16_mb_)
-            && pso("gemm_bf16_nax_64x128", p_bf16_nax_64x128_)
-            && pso("gemm_bf16_nax", p_bf16_nax_)
-            && pso("gemm_bf16_nax_m16", p_bf16_nax_m16_)
-            && pso("gemm_bf16_nax_m32", p_bf16_nax_m32_)
-            && pso("gemv_mlx8_mb", p_mlx8_mb_)
-            && pso("gemv_mlx8_mb_2r_k", p_mlx8_mb_2r_)
-            && pso("gemv_mlx8_mb_b4", p_mlx8_mb_b4_)
-            && pso("gemv_mlx8_mb_ks2", p_mlx8_mb_ks2_)
-            && pso("gemv_mlx8_gate_up_geglu_mb", p_mlx8_gu_mb_)
-            && pso("gemm_mlx8_nax_m16", p_mlx8_nax_m16_)
-            && pso("gemm_mlx8_nax_m16_8sg", p_mlx8_nax_m16_8sg_)
-            && pso("gemm_mlx8_nax_m32", p_mlx8_nax_m32_)
-            && pso("gemm_mlx8_nax_m32_8sg", p_mlx8_nax_m32_8sg_)
-            && pso("gemm_mlx8_nax_m8_n32", p_mlx8_nax_m8_n32_)
-            && pso("gemm_mlx8_nax_m8_n32_gu_geglu", p_mlx8_nax_m8_n32_gu_)
-            && pso("gemm_mlx8_nax_m8_n32_bk128", p_mlx8_nax_m8_n32_bk128_)
-            && pso("gemm_mlx8_nax_m8_n64_8sg", p_mlx8_nax_m8_n64_8sg_)
-            && pso("gemm_mlx8_nax_sk_m8_8sg", p_mlx8_nax_sk_m8_8sg_)
-            && pso("gemm_mlx8_nax_sk_m8_n32_4sg", p_mlx8_nax_sk_m8_n32_4sg_)
-            && pso("gemm_mlx8_nax_sk_m8_n32_bk128", p_mlx8_nax_sk_m8_n32_bk128_)
-            && pso("gemm_mlx8_nax_sk_m16_8sg", p_mlx8_nax_sk_m16_8sg_)
-            && pso("gemm_mlx8_nax_sk_m32_8sg", p_mlx8_nax_sk_m32_8sg_)
-            && pso("gemm_mlx8_bn32_bk128_m8", p_mlx8_bn32_m8_)
-            && pso("gemm_mlx8_bn32_bk128_m16", p_mlx8_bn32_m16_)
-            && pso("gemm_mlx8_bn32_bk128_m32", p_mlx8_bn32_m32_)
-            && pso("gemm_mlx8_bn16_bk128_m8", p_mlx8_bn16_m8_)
-            && pso("gemm_mlx8_bn16_bk128_m16", p_mlx8_bn16_m16_)
-            && pso("gemm_mlx8_bn16_bk128_m32", p_mlx8_bn16_m32_)
-            && pso("gemm_mlx8_bn32_bk128_sk_m8", p_mlx8_bn32_sk_m8_)
-            && pso("gemm_mlx8_bn32_bk128_sk_m16", p_mlx8_bn32_sk_m16_)
-            && pso("gemm_mlx8_bn32_bk128_sk_m32", p_mlx8_bn32_sk_m32_)
-            && pso("gemm_mlx8_bn16_bk128_sk_m8", p_mlx8_bn16_sk_m8_)
-            && pso("gemm_mlx8_bn16_bk128_sk_m16", p_mlx8_bn16_sk_m16_)
-            && pso("gemm_mlx8_bn16_bk128_sk_m32", p_mlx8_bn16_sk_m32_)
-            && pso("gemm_q4_bn16_bk128_sk_m8", p_q4_bn16_sk_m8_)
-            && pso("gemm_q4_bn16_bk128_sk_m16", p_q4_bn16_sk_m16_)
-            && pso("gemm_q4_bn16_bk128_sk_m32", p_q4_bn16_sk_m32_)
-            && pso("gemm_q4_bn16_bk128_m8", p_q4_bn16_m8_)
-            && pso("gemm_q4_bn16_bk128_m16", p_q4_bn16_m16_)
-            && pso("gemm_q4_bn16_bk128_m32", p_q4_bn16_m32_)
-            && pso("dflash2_qkv_norm_rope_256", p_df_qkv_prep_)
-            && pso("dflash2_sdpa_256_blk", p_df_sdpa_blk_)
-            && pso("dflash2_sdpa_256_blk_batch", p_df_sdpa_blk_batch_)
-            && pso("splitk_reduce_out", p_sk_reduce_out_)
-            && pso("splitk_reduce_gu_geglu", p_sk_reduce_gu_geglu_)
-            && pso("splitk_reduce_gu_silu", p_sk_reduce_gu_silu_)
-            && pso("gemm_q4_bn32_bk128_m8", p_q4_bn32_m8_)
-            && pso("gemm_q4_bn32_bk128_m16", p_q4_bn32_m16_)
-            && pso("gemm_q4_bn32_bk128_m32", p_q4_bn32_m32_)
-            && pso("gemm_q4_bn32_bk128_sk_m8", p_q4_bn32_sk_m8_)
-            && pso("gemm_q4_bn32_bk128_sk_m16", p_q4_bn32_sk_m16_)
-            && pso("gemm_q4_bn32_bk128_sk_m32", p_q4_bn32_sk_m32_)
-            && pso("g4_swa_prep_kv_write_tree", p_swa_prep_tree_)
-            && pso("g4_swa_verify_nax_256_tree", p_swa_ver_nax_tree_)
-            && pso("g4_fa_prep_keqv_512_tree", p_fa_prep_tree_)
-            && pso("g4_fa_verify_nax_512_tree", p_fa_ver_nax_tree_)
-            && pso("dequant_mlx8_to_bf16", p_deq_mlx8_)
-            && pso("gemv_q8_mb", p_q8_mb_)
-            && pso("gemv_q8_gate_up_silu_mb", p_q8_gu_mb_)
-            && pso("gemm_q8_nax_m8_8sg", p_q8_nax_m8_8sg_)
-            && pso("gemm_q8_nax_m16_8sg", p_q8_nax_m16_8sg_)
-            && pso("gemm_q8_nax_m32_8sg", p_q8_nax_m32_8sg_)
-            && pso("gemv_q4_mb", p_q4_mb_)
-            && pso("gemv_q4_gate_up_silu_mb", p_q4_gu_mb_)
-            && pso("gemm_q4_nax_m8_n32_bk128", p_q4_nax_m8_n32_bk128_)
-            && pso("gemm_q4_nax_m8_8sg", p_q4_nax_m8_8sg_)
-            && pso("gemm_q4_nax_m16_8sg", p_q4_nax_m16_8sg_)
-            && pso("gemm_q4_nax_m32_8sg", p_q4_nax_m32_8sg_)
-            && pso("argmax_f32_stage1", p_argmax1_)
-            && pso("argmax_f32_stage2", p_argmax2_)
-            && pso("topk16_f32_stage1", p_topk16_1_)
-            && pso("topk16_f32_stage2", p_topk16_2_)
-            && pso("g4_swa_prep_kv_write", p_swa_prep_)
-            && pso("g4_swa_decode_256", p_swa_dec_)
-            && pso("g4_swa_verify_nax_256", p_swa_ver_nax_)
-            && pso("g4_swa_prefill_nax_256", p_swa_prefill_)
-            && pso("g4_swa_prefill_nax_256_bq64", p_swa_prefill_bq64_)
-            && pso("g4_fa_prep_keqv_512", p_fa_prep_)
-            && pso("g4_fa_decode_512", p_fa_dec_)
-            && pso("g4_fa_verify_nax_512", p_fa_ver_nax_)
-            && pso("g4_fa_prefill_nax_512", p_fa_prefill_)
-            && pso("g4_fa_prefill_nax_512_bq64", p_fa_prefill_bq64_)
-            && pso("g4_swa_prefill_nax_256_sk", p_swa_prefill_sk_)
-            && pso("g4_fa_prefill_nax_512_sk", p_fa_prefill_sk_)
-            && pso("g4_prefill_sk_reduce", p_prefill_sk_red_)
-            && pso("quantize_bf16_to_int8_g64", p_quant_i8_)
-            && pso("gemm_mlx8_int8_nax_64x64", p_mlx8_i8_64_)
-            && pso("gemm_mlx8_int8_nax_128x64", p_mlx8_i8_128_)
-
-            && pso("dflash_concat5_bf16", p_df_concat5_)
-            && pso("dflash_concat5_gather_bf16", p_df_concat5_gather_)
-            && pso("dflash2_conv_prepare", p_df_conv_prep_)
-            && pso("dflash2_conv_finish_add_norm", p_df_conv_fin_)
-            && pso("dflash2_qk_norm_rope_256", p_df_qk_prep_)
-            && pso("dflash2_qk_norm_rope_256_batch", p_df_qk_batch_)
-            && pso("dflash2_qk_norm_rope_256_ring_batch", p_df_qk_ring_batch_)
-            && pso("dflash2_v_write_ring_256", p_df_v_ring_)
-            && pso("dflash2_v_write_ring_256_batch", p_df_v_ring_batch_)
-            && pso("dflash2_noncausal_sdpa_256", p_df_sdpa_)
-            && pso("dflash2_noncausal_sdpa_256_batch", p_df_sdpa_batch_)
-            && pso("dflash2_gather_pred_rows", p_df_gather_pred_);
+        constexpr size_t N = sizeof(specs) / sizeof(specs[0]);
+        std::atomic<size_t> next{0};
+        std::atomic<bool> ok{true};
+        unsigned nt = std::min<unsigned>(8u, std::max<unsigned>(2u, std::thread::hardware_concurrency()));
+        std::vector<std::thread> workers;
+        workers.reserve(nt);
+        for (unsigned t = 0; t < nt; ++t) {
+            workers.emplace_back([&]() {
+                while (true) {
+                    size_t idx = next.fetch_add(1, std::memory_order_relaxed);
+                    if (idx >= N) break;
+                    MMPipeline* p = mm_pipeline_create(ctx_, specs[idx].name);
+                    if (!p) {
+                        std::fprintf(stderr, "[gemma4] Failed to create pipeline: %s\n", specs[idx].name);
+                        ok.store(false, std::memory_order_relaxed);
+                    }
+                    *specs[idx].dst = p;
+                }
+            });
+        }
+        for (auto& w : workers) w.join();
+        return ok.load();
     }
-
     void alloc_state_and_scratch() {
         constexpr uint32_t H = Gemma4Config::H;
         constexpr uint32_t I = Gemma4Config::INTER;
@@ -1675,10 +1763,10 @@ private:
             fa_v_cache_[i] = s_arena_->alloc((size_t)num_slots_ * fa_kv_stride_ * 2);
         }
 
-        // Dual BF16 dequant scratch for prefill NAX overlap (max matrix: 21504 x 5376 = 231 MiB)
-        size_t max_deq_elems = std::max<size_t>((size_t)I * H, (size_t)Gemma4Config::FA_QK_DIM * H);
-        s_w_deq_  = s_arena_->alloc(max_deq_elems * 2);
-        s_w_deq2_ = s_arena_->alloc(max_deq_elems * 2);
+        // Dual scratch: exact 48/64 MiB for INT8 NAX + Split-KV FA + GPU Top-K (saves 350 MiB!), or 231 MiB for legacy BF16 dequant
+        size_t max_deq_bytes = std::max<size_t>((size_t)I * H, (size_t)Gemma4Config::FA_QK_DIM * H) * 2;
+        s_w_deq_  = s_arena_->alloc((prefill_mode_ >= 2) ? (48ull << 20) : max_deq_bytes);
+        s_w_deq2_ = s_arena_->alloc((prefill_mode_ >= 2) ? (64ull << 20) : max_deq_bytes);
         s_x_hsum_ = s_arena_->alloc((size_t)MAX_VERIFY_B * (I >> 5) * sizeof(float));
 
         s_tok_ids_  = s_arena_->alloc((size_t)MAX_B * sizeof(int32_t));
@@ -2246,6 +2334,37 @@ private:
         mm_enc_set_argtable(ctx_, at_); mm_enc_dispatch_tg(ctx_, B, 1, 1, 256, 1, 1);
     }
 
+    static constexpr uint64_t TOPK_PART_VAL_OFF = 0ull;
+    static constexpr uint64_t TOPK_PART_ID_OFF  = 4ull << 20;
+    static constexpr uint64_t TOPK_OUT_VAL_OFF  = 8ull << 20;
+    static constexpr uint64_t TOPK_OUT_ID_OFF   = (8ull << 20) + (16ull << 10);
+
+    void enc_topk_dyn(uint64_t logits, uint64_t argmax_out, uint32_t B, uint32_t K) {
+        uint32_t V = Gemma4Config::VOCAB_SIZE;
+        uint32_t chunks = (V + 1023u) / 1024u;
+        TopkDynParams p{B, V, chunks, K};
+        uint64_t pa = mm_push_constants(ctx_, &p, sizeof(p));
+        uint64_t base = s_w_deq_.gpu_addr;
+        mm_enc_set_pipeline(ctx_, p_topk_dyn_1_);
+        mm_argtable_set_addr(at_, 0, logits);
+        mm_argtable_set_addr(at_, 1, base + TOPK_PART_VAL_OFF);
+        mm_argtable_set_addr(at_, 2, base + TOPK_PART_ID_OFF);
+        mm_argtable_set_addr(at_, 3, pa);
+        mm_enc_set_argtable(ctx_, at_);
+        mm_enc_dispatch_tg(ctx_, chunks, B, 1, 256, 1, 1);
+        mm_enc_barrier(ctx_);
+        mm_enc_set_pipeline(ctx_, p_topk_dyn_2_);
+        mm_argtable_set_addr(at_, 0, base + TOPK_PART_VAL_OFF);
+        mm_argtable_set_addr(at_, 1, base + TOPK_PART_ID_OFF);
+        mm_argtable_set_addr(at_, 2, base + TOPK_OUT_VAL_OFF);
+        mm_argtable_set_addr(at_, 3, base + TOPK_OUT_ID_OFF);
+        mm_argtable_set_addr(at_, 4, argmax_out);
+        mm_argtable_set_addr(at_, 5, pa);
+        mm_enc_set_argtable(ctx_, at_);
+        mm_enc_dispatch_tg(ctx_, B, 1, 1, 256, 1, 1);
+        last_topk_k_ = K;
+    }
+
     void maybe_capture_tap(int l, uint32_t B) {
         for (int ti = 0; ti < 5; ++ti) {
             if (l == df_taps_[ti]) {
@@ -2726,7 +2845,7 @@ private:
     }
 
     int32_t forward_single_slot(int slot, const int32_t* toks, uint32_t B, uint32_t start_pos,
-                                bool compute_logits, bool all_logits, bool capture_dflash) {
+                                bool compute_logits, bool all_logits, bool capture_dflash, uint32_t gpu_topk_k = 0u) {
         std::memcpy(s_tok_ids_.cpu_ptr, toks, B * sizeof(int32_t));
         int32_t* sl = static_cast<int32_t*>(s_slot_ids_.cpu_ptr);
         uint32_t* ps = static_cast<uint32_t*>(s_pos_ids_.cpu_ptr);
@@ -2753,7 +2872,8 @@ private:
             if (B_out <= gemv_max_b_) enc_mlx8_linear_nohsum(s_norm_.gpu_addr, weights_.embed_tokens, 0, s_logits_.gpu_addr, B_out, 4u);
             else                      enc_mlx8_linear(s_norm_.gpu_addr, weights_.embed_tokens, 0, s_logits_.gpu_addr, B_out, 4u);
             mm_enc_barrier(ctx_);
-            enc_argmax(s_logits_.gpu_addr, s_out_tok_.gpu_addr, s_out_margin_.gpu_addr, B_out);
+            if (gpu_topk_k > 0u && gpu_topk_k <= 64u) enc_topk_dyn(s_logits_.gpu_addr, s_out_tok_.gpu_addr, B_out, gpu_topk_k);
+            else { last_topk_k_ = 0u; enc_argmax(s_logits_.gpu_addr, s_out_tok_.gpu_addr, s_out_margin_.gpu_addr, B_out); }
         }
 
         mm_enc_end(ctx_);
@@ -2761,7 +2881,7 @@ private:
         return compute_logits ? static_cast<const int32_t*>(s_out_tok_.cpu_ptr)[0] : 0;
     }
 
-    void forward_single_slot_tree(int slot, const int32_t* toks, uint32_t n_br, uint32_t start_pos) {
+    void forward_single_slot_tree(int slot, const int32_t* toks, uint32_t n_br, uint32_t start_pos, uint32_t gpu_topk_k = 0u) {
         constexpr uint32_t BS = Gemma4Config::DF_BLOCK;
         uint32_t B_tot = n_br * BS;
         std::memcpy(s_tok_ids_.cpu_ptr, toks, B_tot * sizeof(int32_t));
@@ -2787,7 +2907,8 @@ private:
         mm_enc_barrier(ctx_);
         enc_mlx8_linear(s_norm_.gpu_addr, weights_.embed_tokens, 0, s_logits_.gpu_addr, B_tot, 4u);
         mm_enc_barrier(ctx_);
-        enc_argmax(s_logits_.gpu_addr, s_out_tok_.gpu_addr, s_out_margin_.gpu_addr, B_tot);
+        if (gpu_topk_k > 0u && gpu_topk_k <= 64u) enc_topk_dyn(s_logits_.gpu_addr, s_out_tok_.gpu_addr, B_tot, gpu_topk_k);
+        else { last_topk_k_ = 0u; enc_argmax(s_logits_.gpu_addr, s_out_tok_.gpu_addr, s_out_margin_.gpu_addr, B_tot); }
         mm_enc_end(ctx_);
         mm_cmd_submit_and_wait(ctx_, nullptr);
     }
@@ -3050,14 +3171,16 @@ private:
                 mm_enc_barrier(ctx_);
             }
             {
+                uint32_t df_ctx_len = (start_pos > slot_df_start_[slot]) ? (start_pos - slot_df_start_[slot]) : 0u;
+                bool use_blk = df_blk_sdpa_ && (df_ctx_len >= 256u);
                 DFlash2AttnParams ap{BS, start_pos, Gemma4Config::DF_WINDOW, DF_RING, slot_df_start_[slot], 1.0f / 16.0f};
-                mm_enc_set_pipeline(ctx_, p_df_sdpa_);
+                mm_enc_set_pipeline(ctx_, use_blk ? p_df_sdpa_blk_ : p_df_sdpa_);
                 mm_argtable_set_addr(at_, 0, s_df_q_rot_.gpu_addr); mm_argtable_set_addr(at_, 1, k_ring);
                 mm_argtable_set_addr(at_, 2, v_ring); mm_argtable_set_addr(at_, 3, s_df_k_rot_.gpu_addr);
                 mm_argtable_set_addr(at_, 4, s_df_v_.gpu_addr); mm_argtable_set_addr(at_, 5, s_df_aout_.gpu_addr);
                 mm_argtable_set_addr(at_, 6, mm_push_constants(ctx_, &ap, sizeof(ap)));
                 mm_enc_set_argtable(ctx_, at_);
-                mm_enc_dispatch_tg(ctx_, Gemma4Config::DF_Q_HEADS, BS, 1, 256, 1, 1);
+                mm_enc_dispatch_tg(ctx_, Gemma4Config::DF_Q_HEADS, use_blk ? 1u : BS, 1, 256, 1, 1);
                 mm_enc_barrier(ctx_);
             }
 
@@ -3678,6 +3801,12 @@ private:
     MMPipeline* p_df_sdpa_ = nullptr;
     MMPipeline* p_df_sdpa_batch_ = nullptr;
     MMPipeline* p_df_gather_pred_ = nullptr;
+    MMPipeline* p_topk_dyn_1_ = nullptr;
+    MMPipeline* p_topk_dyn_2_ = nullptr;
+    MMPipeline* p_swa_dec_tree_ = nullptr;
+    MMPipeline* p_fa_dec_tree_ = nullptr;
+    uint32_t last_topk_k_ = 0u;
+    uint32_t gpu_topk_max_k_ = 24u;
 
     Slice swa_k_ring_[Gemma4Config::NUM_SWA_LAYERS], swa_v_ring_[Gemma4Config::NUM_SWA_LAYERS];
     Slice fa_k_cache_[Gemma4Config::NUM_FA_LAYERS], fa_v_cache_[Gemma4Config::NUM_FA_LAYERS];

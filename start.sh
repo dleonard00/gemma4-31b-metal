@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Control script for Gemma-4-31B-IT-8bit Bare-Metal Metal 4.1 Engine (MLX8 + Q4_0 DFlash2 + Adaptive Tree + Batched c2..c4).
+# Control script for Gemma-4-31B-IT-8bit Bare-Metal Metal 4.1 Engine (Native C++20 gemma4-http + MLX8 + Q4_0 DFlash2 + 6-Gram + GPU Top-K).
 set -euo pipefail
 
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
@@ -12,6 +12,7 @@ MAX_CTX="${GEMMA4_MAX_CTX:-${MAX_CTX:-32768}}"
 if [[ -n "${GEMMA4_MODEL_DIR:-}" ]]; then MODEL_DIR="$GEMMA4_MODEL_DIR"
 elif [[ -n "${MODEL_DIR:-}" ]]; then MODEL_DIR="$MODEL_DIR"
 elif [[ -d "/Users/Shared/ai/models/mlx-serve/mlx-community/gemma-4-31b-it-8bit" ]]; then MODEL_DIR="/Users/Shared/ai/models/mlx-serve/mlx-community/gemma-4-31b-it-8bit"
+elif [[ -d "$HOME/apps/ai/models/mlx-serve/mlx-community/gemma-4-31b-it-8bit" ]]; then MODEL_DIR="$HOME/apps/ai/models/mlx-serve/mlx-community/gemma-4-31b-it-8bit"
 elif [[ -d "$HOME/apps/ai/models/mlx-community/gemma-4-31b-it-8bit" ]]; then MODEL_DIR="$HOME/apps/ai/models/mlx-community/gemma-4-31b-it-8bit"
 else MODEL_DIR="$HOME/models/mlx-community/gemma-4-31b-it-8bit"; fi
 
@@ -20,7 +21,10 @@ elif [[ -n "${DRAFT_DIR:-}" ]]; then DFLASH_DIR="$DRAFT_DIR"
 elif [[ -d "/Users/Shared/ai/models/RedHatAI/gemma-4-31B-it-speculator.dflash2" ]]; then DFLASH_DIR="/Users/Shared/ai/models/RedHatAI/gemma-4-31B-it-speculator.dflash2"
 elif [[ -d "$HOME/apps/ai/models/RedHatAI/gemma-4-31B-it-speculator.dflash2" ]]; then DFLASH_DIR="$HOME/apps/ai/models/RedHatAI/gemma-4-31B-it-speculator.dflash2"
 else DFLASH_DIR="$HOME/models/RedHatAI/gemma-4-31B-it-speculator.dflash2"; fi
+
 PYTHON_BIN="${GEMMA4_PYTHON:-${DIR}/.venv/bin/python}"
+HTTP_BIN="${DIR}/build/gemma4-http"
+USE_PY="${GEMMA4_USE_PYTHON_SERVER:-0}"
 LOG_DIR="$DIR/logs"
 mkdir -p "$LOG_DIR"
 LOG_FILE="$LOG_DIR/server-${PORT}.log"
@@ -39,19 +43,21 @@ export GEMMA4_DF_TAU="${GEMMA4_DF_TAU:-0.0}"
 export GEMMA4_MAX_TREE_BR="${GEMMA4_MAX_TREE_BR:-$DEF_TREE_BR}"
 export GEMMA4_DRAFT_MODE="${GEMMA4_DRAFT_MODE:-auto}"
 export GEMMA4_SOLOSPEC_DIR="${GEMMA4_SOLOSPEC_DIR:-}"
+export GEMMA4_PYTHON="$PYTHON_BIN"
 
 usage() {
   cat <<EOF
-Usage: $0 {start|stop|restart|status|run|--help} [extra server.py flags...]
+Usage: $0 {start|stop|restart|status|run|--help} [extra server flags...]
 
 Environment variables:
-  MODEL_DIR / GEMMA4_MODEL_DIR   Target model directory (default: \$HOME/models/mlx-community/gemma-4-31b-it-8bit)
-  DRAFT_DIR / GEMMA4_DFLASH_DIR  DFlash2 drafter directory (default: \$HOME/models/RedHatAI/gemma-4-31B-it-speculator.dflash2)
+  MODEL_DIR / GEMMA4_MODEL_DIR   Target model directory (default: auto-detected)
+  DRAFT_DIR / GEMMA4_DFLASH_DIR  DFlash2 drafter directory (default: auto-detected)
   HOST / GEMMA4_HOST             Bind host (default: 0.0.0.0)
   PORT / GEMMA4_PORT             Bind port (default: 8113)
   MAX_CTX / GEMMA4_MAX_CTX       Max context per slot (default: 32768)
+  GEMMA4_USE_PYTHON_SERVER       Set to 1 to use legacy FastAPI server.py instead of native C++20 gemma4-http
   GEMMA4_MAX_TREE_BR             Max speculative tree branches 1..4 (auto: 2 on >=60 GPU cores, 4 otherwise)
-  GEMMA4_QKV_SK / GU_SK / OD_SK  Split-K factors 1..8 for QKV / Gate-Up / Out-Down projections (default: 4)
+  GEMMA4_QKV_SK / GU_SK / OD_SK  Split-K factors 1..8 (auto: 6 on Ultra, 4 on Max)
   GEMMA4_BAYES_PRUNER            Enable Bayes speculative pruner for c1 (default: 1)
   GEMMA4_BATCH_PRUNER            Enable Bayes speculative pruner for c2..c4 (default: 1)
   GEMMA4_DISABLE_DFLASH          Set to 1 to disable DFlash2 speculation
@@ -63,10 +69,18 @@ ensure_env() {
   if [[ ! -d "$DIR/.venv" && -z "${GEMMA4_PYTHON:-}" ]]; then
     uv sync
   fi
-  if [[ ! -f "$DIR/build/libgemma4_metal.dylib" ]]; then
-    echo "Building libgemma4_metal.dylib..."
-    if xcrun --find metal >/dev/null 2>&1; then make -j4 metallib; fi
-    make -j4 dylib
+  if [[ "$USE_PY" == "1" ]]; then
+    if [[ ! -f "$DIR/build/libgemma4_metal.dylib" ]]; then
+      echo "Building libgemma4_metal.dylib..."
+      if xcrun --find metal >/dev/null 2>&1; then make -j4 metallib; fi
+      make -j4 dylib
+    fi
+  else
+    if [[ ! -x "$HTTP_BIN" ]]; then
+      echo "Building gemma4-http..."
+      if xcrun --find metal >/dev/null 2>&1; then make -j4 metallib; fi
+      make -j4 http
+    fi
   fi
 }
 
@@ -74,26 +88,49 @@ url_ready() { curl -sf -m 3 "${URL}/health" >/dev/null 2>&1; }
 
 cmd_run() {
   ensure_env
-  exec "$PYTHON_BIN" "$DIR/server.py" \
-    --host "$HOST" --port "$PORT" \
-    --model-dir "$MODEL_DIR" \
-    --dflash-dir "$DFLASH_DIR" \
-    --solospec-dir "$GEMMA4_SOLOSPEC_DIR" \
-    --draft-mode "$GEMMA4_DRAFT_MODE" \
-    --max-ctx "$MAX_CTX" "$@"
+  if [[ "$USE_PY" == "1" ]]; then
+    exec "$PYTHON_BIN" "$DIR/server.py" \
+      --host "$HOST" --port "$PORT" \
+      --model-dir "$MODEL_DIR" \
+      --dflash-dir "$DFLASH_DIR" \
+      --solospec-dir "$GEMMA4_SOLOSPEC_DIR" \
+      --draft-mode "$GEMMA4_DRAFT_MODE" \
+      --max-ctx "$MAX_CTX" "$@"
+  else
+    exec "$HTTP_BIN" \
+      --host "$HOST" --port "$PORT" \
+      --model-dir "$MODEL_DIR" \
+      --dflash-dir "$DFLASH_DIR" \
+      --solospec-dir "$GEMMA4_SOLOSPEC_DIR" \
+      --draft-mode "$GEMMA4_DRAFT_MODE" \
+      --max-ctx "$MAX_CTX" \
+      --repo-dir "$DIR" "$@"
+  fi
 }
 
 cmd_start() {
   if url_ready; then echo "gemma4-31b-metal already running at ${URL}"; return 0; fi
   ensure_env
-  nohup "$PYTHON_BIN" "$DIR/server.py" \
-    --host "$HOST" --port "$PORT" \
-    --model-dir "$MODEL_DIR" \
-    --dflash-dir "$DFLASH_DIR" \
-    --solospec-dir "$GEMMA4_SOLOSPEC_DIR" \
-    --draft-mode "$GEMMA4_DRAFT_MODE" \
-    --max-ctx "$MAX_CTX" "$@" \
-    </dev/null >>"$LOG_FILE" 2>&1 &
+  if [[ "$USE_PY" == "1" ]]; then
+    nohup "$PYTHON_BIN" "$DIR/server.py" \
+      --host "$HOST" --port "$PORT" \
+      --model-dir "$MODEL_DIR" \
+      --dflash-dir "$DFLASH_DIR" \
+      --solospec-dir "$GEMMA4_SOLOSPEC_DIR" \
+      --draft-mode "$GEMMA4_DRAFT_MODE" \
+      --max-ctx "$MAX_CTX" "$@" \
+      </dev/null >>"$LOG_FILE" 2>&1 &
+  else
+    nohup "$HTTP_BIN" \
+      --host "$HOST" --port "$PORT" \
+      --model-dir "$MODEL_DIR" \
+      --dflash-dir "$DFLASH_DIR" \
+      --solospec-dir "$GEMMA4_SOLOSPEC_DIR" \
+      --draft-mode "$GEMMA4_DRAFT_MODE" \
+      --max-ctx "$MAX_CTX" \
+      --repo-dir "$DIR" "$@" \
+      </dev/null >>"$LOG_FILE" 2>&1 &
+  fi
   echo $! >"$PID_FILE"
   for _ in $(seq 1 120); do
     if url_ready; then echo "gemma4-31b-metal ready at ${URL}"; return 0; fi

@@ -4,41 +4,40 @@ Bare-metal **C++20 / Metal 4.1 (`MTL4CommandBuffer` + Hardware INT8/BF16 NAX)** 
 
 **100% Mathematically Lossless:** Exact untouched MLX 8-bit target verification + BF16 KV cache (exact Control 0 top-5 logits & `gen_ids`, `384/384` bit-exact `file_edit` AR parity on 6-gram + INT8 NAX prefill, FP32 exact multi-branch tree attention, exact multi-candidate sequential Leviathan/Chen `T>0` rejection sampling, and `3/3` `22.5K` Needle-in-a-Haystack PASS).
 
-### Headline Verified Results (Prompt 9 / Move 37 R4 Winner — Apple M5 Ultra 512 GB & Apple M5 Max 128 GB)
+### Headline Verified Results (Move 37 R5 Winner — Apple M5 Ultra 512 GB & Apple M5 Max 128 GB)
 
-#### Apple M5 Ultra Mac Studio (512 GB, 80-core, `990.7 GB/s`, auto-Ultra `SK=6`, `BN=16`, `BR<=2`, INT8 NAX Prefill + Split-KV + 6-Gram)
+#### Apple M5 Ultra Mac Studio (512 GB, 80-core, `990.7 GB/s`, Native C++20 `gemma4-http`, auto-Ultra `SK=6`, `BN=16`, `BR<=2`, INT8 NAX Prefill + Split-KV + 6-Gram + GPU Top-K Hybrid)
 
-| Metric | Control 0 (`mlx 0.32.5`) | R3 Baseline (`tops` harness) | **Prompt 9 / Move 37 R4 Winner** | Gain vs R3 Baseline / C0 |
-| --- | ---: | ---: | ---: | --- |
-| **Cold Startup / Weight Load** | `3.23 s` (load) | `5.04 s` (`2.80 s` load) | **`~5.04 s` (`2.79 s` load)** | CLT runtime Metal 4.1 compile |
-| **Memory RSS / Swap Delta** | — | `37.25 GiB` / `0.00 MB` | **`37.23 GiB` / `0.00 MB`** (`-3.37 GiB` w/o DFlash2) | **`0.00 MB` swap** |
-| **Control 0 Top-5 & TTFT** | Exact ref | `76.07 ms` / Exact Top-5 | **`65.18 ms` / Exact Top-5** (`gen_ids` exact) | **`-14.3%` TTFT** |
-| **CLI `--bench 128` (`code_fib`)** | — | `78.09 tok/s` (`5.15 emit`) | **`91.54 tok/s`** (`5.583 emit`, `69.62%` acc) | **`+17.2%`** |
-| **`c1 T=0.0` (6 diverse prompts, 256 tok)** | `22.30 tok/s` (`25.59` pure AR) | `81.56` med / `103.57` peak | **`87.37 tok/s` med / `111.36 tok/s` peak** | **`+7.1%` med / `+7.5%` peak** (`3.92×` vs C0, `3.41×` vs AR) |
-| **`file_edit` Refactor (6-Gram Hybrid, 384 tok)** | `24.07 tok/s` (pure AR) | — | **`278.96 tok/s`** (`ar_exact=True`, `384/384`) | **`11.59×` vs AR** (100% bit-exact!) |
-| **`c1 T=0.6` (Lossless Spec, 4 prompts)** | — | `74.38` med / `108.50` peak | **`79.12 tok/s` med / `111.21 tok/s` peak** | **`+6.4%` med** |
-| **Thinking Mode (`<\|channel>thought`)** | — | `116.35` dec / `107.88` e2e | **`115.39 tok/s` dec (`107.26` e2e)** | Exact `399` PASS |
-| **`c4` Concurrent (`T=0.0`, 4 streams)** | — | `134.25` agg / `218.42` sum | **`156.89 tok/s` agg e2e / `248.56 tok/s` sum** | **`+16.9%` agg / `+13.8%` sum** |
-| **`c4` Concurrent (`T=0.6`, 4 streams)** | — | `131.80` agg / `205.07` sum | **`155.32 tok/s` agg e2e / `238.64 tok/s` sum** | **`+17.8%` agg / `+16.4%` sum** |
-| **CLI `B=2048` Cold Prefill** | — | `1,645.9 tok/s` (`1,244 ms`) | **`2,135.6 tok/s` (`959.0 ms`, `2,386` lin-only)** | **`+29.8%`** (Hardware INT8 NAX) |
-| **`5K` Cold Prefill (`4,398` tok)** | `1,462.5 tok/s` | `1,481.5 tok/s` (`3,336 ms`) | **`1,972.5 tok/s`** (`2,229.7 ms`, needle PASS) | **`+33.1%` vs R3 / `+34.9%` OVER MLX C0** |
-| **`5K` Warm Prefix Cache TTFT** | — | `94.20 ms` (`35.4×`) | **`67.92 ms`** (`4,376` cached, `32.8×` cold) | **`-27.9%` warm TTFT** |
-| **`22.5K` Cold Prefill (`22,893` tok)** | — | `1,265.2 tok/s` (`18,094 ms`) | **`1,552.2 tok/s`** (`14,748.9 ms`) | **`+22.7%` vs R3** |
-| **`22.5K` Warm Prefix Cache TTFT** | — | `153.19 ms` (`118.1×`) | **`91.55 ms`** (`22,871` cached, **`161.1×`** cold) | **`-40.2%` warm TTFT** |
-| **`22.5K` Needle-in-a-Haystack** | — | `3/3 PASS` | **`3/3 PASS`** (`10%`, `50%`, `90%`) | Exact recall |
-| **Anthropic `/v1/messages` (Sync & SSE)** | — | `2/2 PASS` | **`2/2 PASS`** (`399` sync / `42` SSE) | Full SSE streaming |
+| Metric | Control 0 (`mlx 0.32.5`) | Move 37 R3 | Move 37 R4 (`server.py`) | **Move 37 R5 Winner (`gemma4-http`)** | Gain vs R4 / C0 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| **Cold Startup (`start.sh`)** | `3.23 s` (load) | `5.04 s` | `5.04 s` | **`4.93 s`** (native C++20) | 8-thread parallel PSO + tok |
+| **Memory RSS / Swap Delta** | — | `37.25 GiB` | `37.23 GiB` / `0.00 MB` | **`36.89 GiB` / `0.00 MB`** | **`-0.34 GiB` vs R4**, `0.00 MB` swap |
+| **`c1 T=0.0` (6 diverse prompts, 256 tok)** | `22.30 tok/s` (`25.59` AR) | `81.56` med / `103.57` peak | `87.37` med / `111.36` peak | **`94.72 tok/s` med / `99.47` peak** (`math 99.5`, `code 98.9`, `JSON 97.8`, `logic 91.6`) | **`+8.4%` med vs R4 (`4.25×` vs C0!)** |
+| **`file_edit` Refactor (6-Gram Hybrid, 384 tok)** | `24.07 tok/s` (AR) | — | `278.96 tok/s` | **`360.79 tok/s` dec** (`280.15` e2e) | **`+29.3%` vs R4 (`14.99×` vs AR!)** |
+| **`c1 T=0.6` (GPU Top-K Hybrid, Lossless)** | — | `74.38` med | `79.12` med | **`83.66 tok/s` med** (`math 102.0`, `JSON 97.2`, `logic 86.1`) | **`+5.7%` med vs R4** |
+| **Thinking Mode (`<\|channel>thought`)** | — | `116.35` dec | `115.39` dec | **`114.40 tok/s` dec** (`PASS`) | Exact reasoning blocks |
+| **`c4` Concurrent (`T=0.0`, 4 streams)** | — | `134.25` agg / `218.42` sum | `156.89` agg / `248.56` sum | **`158.07 tok/s` agg e2e / `248.79 tok/s` sum** | **`+0.8%` vs R4 (`+17.7%` vs R3)** |
+| **`c4` Concurrent (`T=0.6`, 4 streams)** | — | `131.80` agg / `205.07` sum | `155.32` agg / `238.64` sum | **`166.93 tok/s` agg e2e / `261.88 tok/s` sum** | **`+7.5%` agg / `+9.7%` sum vs R4!** |
+| **`5K` Cold Prefill (`5,473` tok)** | `1,462.5 tok/s` | `1,481.5 tok/s` | `1,972.5 tok/s` | **`1,973.5 tok/s`** (`2.773 s` TTFT, needle PASS) | **`+34.9%` OVER MLX C0** |
+| **`5K` Warm Prefix Cache TTFT** | — | `94.20 ms` | `67.92 ms` | **`70.6 ms`** (`5,446/5,465` cached, **`39.3×`** cold) | Zero-RSS Split-KV NAX |
+| **`24.5K` Cold Prefill (`24,523` tok)** | — | `1,265.2 tok/s` | `1,552.2 tok/s` (`22.9K`) | **`1,528.6 tok/s` med** (`3/3` Needle PASS) | **`3/3` `24.5K` Needle PASS** |
+| **`24.5K` Warm Prefix Cache TTFT** | — | `153.19 ms` | `91.55 ms` (`22.9K`) | **`100.9 ms`** (`24,496/24,515` cached, **`159.0×`** cold) | **`159.0×` over cold!** |
+| **OpenAI & Anthropic `/v1/messages` (Sync+SSE)** | — | `2/2 PASS` | `2/2 PASS` | **`ALL PASS`** (OAI NS + `/v1/completions` + Anth NS/SSE) | Native C++20 SSE |
 
-#### Apple M5 Max MacBook Pro (128 GB, 40-core, `~554 GB/s`, auto `GEMMA4_MAX_TREE_BR=4`)
+#### Apple M5 Max MacBook Pro (128 GB, 40-core, `~554 GB/s`, auto `GEMMA4_MAX_TREE_BR=4`, Native C++20 `gemma4-http`)
 
-| Metric | Move 37 R2 Baseline | **Move 37 R3 Winner** | Gain |
+| Metric | R4 Baseline (`server.py`, M5 Max) | **Move 37 R5 Winner (`gemma4-http`)** | Gain vs R4 Baseline |
 | --- | ---: | ---: | --- |
-| **Cold Startup / Peak RSS / Swap** | `6.75 s` / `41.09 GiB` / `216.7 MB` | **`4.65 s` / `37.21 GiB` / `0.0 MB`** | **`-31%` start, `-3.88 GiB` RAM, `0 MB` swap** |
-| **`c1 T=0.0` (6 diverse prompts)** | `53.09` med / `61.33` peak | **`64.93 tok/s` med / `76.29 tok/s` peak** | **`+22.3%` med / `+24.4%` peak** |
-| **`c1 T=0.6` Median / Peak** | `45.86 tok/s` | **`51.43 tok/s` med / `68.66 tok/s` peak** | **`+12.1%`** |
-| **`c4` Concurrent (`T=0.0` / `T=0.6`)** | `86.78` / `86.25 tok/s` e2e | **`94.81` / `95.81 tok/s` agg e2e** (`147.1` / `140.9` sum) | **`+9.3%` / `+11.1%`** |
-| **`4K` Cold / Warm Prefix Cache TTFT** | `636.6 tok/s` / `138.7 ms` | **`640.0 tok/s` / `122.8 ms`** (`4,108/4,128` cached) | **`-11.5%` warm TTFT** |
-| **`16K` Cold / Warm Prefix Cache TTFT** | `611.5 tok/s` / `171.4 ms` | **`610.8 tok/s` / `163.0 ms`** (`3/3` Needle PASS) | **`-4.9%` warm TTFT** |
-| **Thinking / Anthropic `/v1/messages`** | `61.26 tok/s` / Sync only | **`74.01 tok/s` (`+20.8%`) / `2/2 PASS` (Sync + SSE)** | Full SSE streaming |
+| **Cold Startup (Zero-Xcode Runtime Metal)** | `9.11 s` | **`3.02 s`** | **`3.02×` faster (`-66.8%`)** |
+| **Peak RSS / Swap Delta** | `37.43 GiB` / `0.0 MB` | **`36.89 GiB` / `0.0 MB`** | **`-0.54 GiB` (`-553 MiB`), `0 MB` swap** |
+| **`c1 T=0.0` (6 diverse prompts, 256 tok)** | `65.39` med / `73.94` peak | **`64.84` med / `74.07` peak** (`TTFT 118–182 ms`) | Parity (`json_api` new peak) |
+| **`c1 T=0.6` (Lossless Spec, 6 prompts)** | `51.52` med / `68.70` peak | **`49.62–52.21` med / `69.06` peak** | GPU Top-K + 16-wide NEON hybrid |
+| **`c4` Concurrent (`T=0.0`, 4×256 tok)** | `90.95` agg / `142.23` sum | **`97.44 tok/s` agg e2e / `149.61 tok/s` sum** | **`+7.1%` agg / `+5.2%` sum** |
+| **`c4` Concurrent (`T=0.6`, 4×256 tok)** | `95.06` agg / `139.48` sum | **`97.50 tok/s` agg e2e / `142.02 tok/s` sum** | **`+2.6%` agg / `+1.8%` sum** |
+| **`4K` Cold Prefill + Needle / Warm TTFT** | `756.5 tok/s` / `119.5 ms` | **`760.0 tok/s` / `122.5 ms`** (`4,108/4,128` cached) | **`+0.5%` cold**, Needle PASS |
+| **`16K` Cold Prefill + `3/3` Needle / Warm** | `690.0 tok/s` / `135.6 ms` | **`708.6` med / `778.8` peak tok/s** (`3/3` Needle PASS) | **`+2.7%` med / `+11.9%` peak** |
+| **Thinking Mode (`<\|channel>thought`)** | `63.12 tok/s` | **`65.92 tok/s`** (`543` think chars PASS) | **`+4.4%`** |
+| **Anthropic `/v1/messages` (Sync & SSE)** | `2/2 PASS` | **`2/2 PASS`** (`899` sync / 10-event SSE) | Native C++20 SSE |
 
 ---
 
@@ -69,6 +68,13 @@ hf download RedHatAI/gemma-4-31B-it-speculator.dflash2 \
 ---
 
 ## What Changes Were Made & Metrics Optimized
+
+### Move 37 R5 Breakthroughs (Native C++20 `gemma4-http` + 8-Thread Parallel PSO Cold-Start + Zero-RSS GPU Top-K Hybrid + Adaptive Block-Shared DFlash2 SDPA)
+- **Native C++20 HTTP/1.1 Keep-Alive + SSE Server (`build/gemma4-http`) + Native SentencePiece BPE Detokenizer (`src/spm_detok.hpp`) + Prompt-Only `tokenizer_helper.py`:** Eliminated Python GIL, FastAPI, Uvicorn, `ctypes`, and per-token HF detokenization from the hot decode path, lifting **`c4 T=0.0` by `+7.1%`** (`90.95 -> 97.44` agg / `149.61` sum), **`c4 T=0.6` by `+2.6%`** (`95.06 -> 97.50` agg), and **Thinking Mode by `+4.4%`** (`63.12 -> 65.92 tok/s`). Legacy `server.py` remains available via `GEMMA4_USE_PYTHON_SERVER=1`.
+- **8-Thread Parallel Metal PSO Compilation + Parallel Tokenizer/Engine Cold-Start + Pruning 16 Unused Legacy PSOs:** Slashed zero-Xcode runtime cold startup by **`3.02×`** (**`9.11 s -> 3.02 s`** on M5 Max!).
+- **Exact INT8 NAX Scratch Sizing (`s_w_deq_` / `s_w_deq2_`):** Automatically trims unused legacy BF16 dequant scratch when `prefill_mode_ >= 2`, cutting peak RSS by **`-0.54 GiB`** (`37.43 -> 36.89 GiB`, `0.0 MB` swap delta).
+- **Zero-RSS GPU Batched Top-K (`topk_f32_stage1`/`stage2`, `1 <= K <= 64`, `oMLX` PR `#6203` inspired) + Lazy 16-Wide ARM NEON `vcgeq_f32` Hybrid (`GEMMA4_GPU_TOPK_MAX_K=24`):** Reuses idle `s_w_deq_` (`0 bytes` extra RSS, verified **`0.00000000`** exact probability parity at `K=16` & `K=64`); routes `1 <= K <= 24` to GPU Batched Top-K and Gemma-4's default `K=64` / multi-branch trees to lazy 16-wide NEON CPU scanning (avoiding redundant scans of unvisited tree rows).
+- **Adaptive Block-Shared `fast::exp2` DFlash2 SDPA (`p_df_sdpa_blk_`):** Automatically engages 8×-less-KV-DRAM block-shared `fast::exp2` SDPA at `df_ctx >= 256` (`-0.77 ms` draft latency, `8.04 -> 7.27 ms`) while retaining full 256-TG occupancy on short contexts (`< 256`).
 
 ### Prompt 9 / Move 37 R4 Breakthroughs (Hardware INT8 NAX Prefill + Split-KV FlashPrefill + Escalating 6-Gram + Auto-Ultra R4)
 - **Apple MLX Hardware INT8 NAX MLX8 Prefill (`gemm_mlx8_int8_nax_128x64` / `64x64`, `16×64×32` register-`ct_a` + exact per-64-group bias correction, reusing `s_w_deq2_` with 0 extra RSS):** Replaced BF16 dequant prefill for `B>=64`, jumping `B=2048` prefill by **`+29.8%`** (`1,645.9 -> 2,135.6 tok/s`, `2,386 tok/s` linear-only), **`5K` cold prefill by `+33.1%`** (`1,481.5 -> 1,972.5 tok/s`, **`+34.9%` over stock MLX `0.32.5`**), and **`22.5K` cold prefill by `+22.7%`** (`1,265.2 -> 1,552.2 tok/s`) with `3/3` `22.5K` Needle PASS.
@@ -145,6 +151,8 @@ uv sync
 
 | Env Var | Default | Description |
 | --- | --- | --- |
+| `GEMMA4_USE_PYTHON_SERVER` | `0` | Set to `1` to run legacy FastAPI `server.py` instead of native C++20 `build/gemma4-http` |
+| `GEMMA4_GPU_TOPK_MAX_K` | `24` | Max `top_k` routed to Zero-RSS GPU Batched Top-K (`0..64`; larger `K` & multi-branch trees use 16-wide NEON CPU) |
 | `GEMMA4_DRAFT_MODE` | `auto` | `auto` (6-Gram + DFlash2), `dflash2`, `solospec`, or `none` |
 | `GEMMA4_PREFILL_MODE` | `2` | `2` = Hardware INT8 NAX MLX8 prefill (`1,972 tok/s` 5K), `0` = legacy BF16 dequant |
 | `GEMMA4_NGRAM` | `1` | Enable zero-cost escalating 6-gram prompt-lookup hybrid (`279 tok/s` on `file_edit`, bit-exact) |
@@ -207,6 +215,7 @@ curl -s http://127.0.0.1:8113/v1/messages \
 
 This engine builds on open-source research, kernel algorithms, and model checkpoints shared by the Apple Silicon and speculative decoding community:
 
+- **`bleugreen` & `jundot` (`oMLX` PR `#6203`)** — Zero-overhead GPU batched Top-K verification algorithm adapted for our `topk_f32_stage1`/`topk_f32_stage2` (`0.00000000` parity, 0 extra RSS) hybrid sampler: [jundot/omlx#6203](https://github.com/jundot/omlx/pull/6203).
 - **Apple MLX Team** — `affine_qmm_t_int_nax` (`qmm_t_int_nax_staged_impl`) hardware INT8 NAX `g=64` matrix multiplication algorithm adapted for our **`2,135 tok/s` (`B=2048`) / `1,972.5 tok/s` (`5K`)** MLX8 prefill kernels: [ml-explore/mlx](https://github.com/ml-explore/mlx).
 - **Pavlo Molchanov (`@PavloMolchanov`) & NVIDIA Research** — **SoloSpec** self-drafting LoRA + LiteTree speculative decoding architecture, Gemma-4-31B evaluation benchmarks (`7.2` accepted tokens, `360–369M` LoRA), and lossy-draft / exact-verify insight shaping our `--draft-mode solospec` readiness: [X post (accepted tokens)](https://x.com/PavloMolchanov/status/2132752850732421168) · [X post (speedups)](https://x.com/PavloMolchanov/status/2132752855518097703) · [NVlabs/SoloSpec](https://github.com/NVlabs/SoloSpec) · [nvidia/solospec (HF Collection)](https://huggingface.co/collections/nvidia/solospec) · [Project Page](https://nvlabs.github.io/SoloSpec/).
 - **`@minimodels_ai`** — First Apple M5 Ultra Metal SoloSpec port & benchmark demonstrating >3.7× greedy decode speedup on Apple Silicon: [X post](https://x.com/minimodels_ai/status/2132845041529848232).
