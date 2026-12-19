@@ -56,6 +56,8 @@ Environment variables:
   PORT / GEMMA4_PORT             Bind port (default: 8113)
   MAX_CTX / GEMMA4_MAX_CTX       Max context per slot (default: 32768)
   GEMMA4_USE_PYTHON_SERVER       Set to 1 to use legacy FastAPI server.py instead of native C++20 gemma4-http
+  GEMMA4_SLOTS                   Concurrent KV slots 1..8 (default: 8)
+  GEMMA4_C8_MAX_B                Max total verify tokens for c5..c8 bursts (default: 32, single-tile Split-K NAX)
   GEMMA4_MAX_TREE_BR             Max speculative tree branches 1..4 (auto: 2 on >=60 GPU cores, 4 otherwise)
   GEMMA4_QKV_SK / GU_SK / OD_SK  Split-K factors 1..8 (auto: 6 on Ultra, 4 on Max)
   GEMMA4_BAYES_PRUNER            Enable Bayes speculative pruner for c1 (default: 1)
@@ -112,7 +114,7 @@ cmd_start() {
   if url_ready; then echo "gemma4-31b-metal already running at ${URL}"; return 0; fi
   ensure_env
   if [[ "$USE_PY" == "1" ]]; then
-    nohup "$PYTHON_BIN" "$DIR/server.py" \
+    nohup caffeinate -dims "$PYTHON_BIN" "$DIR/server.py" \
       --host "$HOST" --port "$PORT" \
       --model-dir "$MODEL_DIR" \
       --dflash-dir "$DFLASH_DIR" \
@@ -121,7 +123,7 @@ cmd_start() {
       --max-ctx "$MAX_CTX" "$@" \
       </dev/null >>"$LOG_FILE" 2>&1 &
   else
-    nohup "$HTTP_BIN" \
+    nohup caffeinate -dims "$HTTP_BIN" \
       --host "$HOST" --port "$PORT" \
       --model-dir "$MODEL_DIR" \
       --dflash-dir "$DFLASH_DIR" \

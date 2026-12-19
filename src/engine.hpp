@@ -83,10 +83,10 @@ struct PrefixSnapshot {
 
 class Gemma4Engine {
 public:
-    static constexpr uint32_t MAX_SLOTS     = 4;
+    static constexpr uint32_t MAX_SLOTS     = 8;
     static constexpr uint32_t PREFILL_CHUNK = 2048;
     static constexpr uint32_t MAX_B         = 2048;
-    static constexpr uint32_t MAX_VERIFY_B  = MAX_SLOTS * Gemma4Config::DF_BLOCK; // 32
+    static constexpr uint32_t MAX_VERIFY_B  = MAX_SLOTS * Gemma4Config::DF_BLOCK; // 64
     static constexpr uint32_t DF_RING       = 2048;
     static constexpr uint32_t DF_PF_WIN     = 512;
 
@@ -132,8 +132,8 @@ public:
                 t_ver_2_ema_ = 65.6;
                 t_ver_3_ema_ = 70.5;
                 t_ver_4_ema_ = 73.7;
-                for (int b = 1; b <= 32; ++b) {
-                    t_verify_batch_ema_[b] = (b <= 8) ? uv[b] : (b <= 16 ? 68.2 : 73.7);
+                for (int b = 1; b <= 64; ++b) {
+                    t_verify_batch_ema_[b] = (b <= 8) ? uv[b] : (b <= 16 ? 68.2 : (b <= 32 ? 73.7 : 73.7 + (b - 32) * 0.9));
                 }
             }
         }
@@ -194,6 +194,9 @@ public:
         if (const char* env = std::getenv("GEMMA4_NGRAM")) {
             ngram_enabled_ = (std::atoi(env) != 0);
         }
+        if (const char* env = std::getenv("GEMMA4_C8_MAX_B")) {
+            c8_max_b_ = (uint32_t)std::max(16, std::min((int)MAX_VERIFY_B, std::atoi(env)));
+        }
         solospec_dir_ = solospec_dir;
         if (solospec_dir_.empty()) {
             if (const char* es = std::getenv("GEMMA4_SOLOSPEC_DIR")) solospec_dir_ = es;
@@ -244,7 +247,7 @@ public:
 
         size_t w_hint = 33ull * (1ull << 30) + 256ull * (1ull << 20);
         w_arena_ = std::make_unique<MetalArena>(ctx_, MetalArena::SLAB_SIZE, w_hint, false, false);
-        if (!weights_.load(model_dir, dflash_enabled_ ? dflash_dir : "", *w_arena_, p_first_touch_)) return false;
+        if (!weights_.load(model_dir, dflash_enabled_ ? dflash_dir : "", *w_arena_, is_ultra_ ? p_first_touch_ : nullptr)) return false;
         dflash_enabled_ = dflash_enabled_ && weights_.dflash.loaded;
 
         size_t s_kv_est = (size_t)num_slots_ * (
@@ -252,10 +255,10 @@ public:
             (size_t)Gemma4Config::NUM_FA_LAYERS  * 2 * Gemma4Config::FA_KV_HEADS  * max_ctx_               * Gemma4Config::FA_HEAD_DIM  * 2 +
             (size_t)Gemma4Config::DF_LAYERS      * 2 * DF_RING                    * Gemma4Config::DF_KV_HEADS * Gemma4Config::DF_HEAD_DIM * 2
         );
-        size_t s_hint = s_kv_est + ((prefill_mode_ >= 2) ? 1952ull : 2304ull) * (1ull << 20);
+        size_t s_hint = s_kv_est + ((prefill_mode_ >= 2) ? 2176ull : 2560ull) * (1ull << 20);
         s_arena_ = std::make_unique<MetalArena>(ctx_, MetalArena::SLAB_SIZE, s_hint, false, false);
         alloc_state_and_scratch();
-        s_arena_->commit_and_first_touch(p_first_touch_);
+        mm_residency_commit(ctx_); // Lazy GPU-demand KV faulting: saves ~45 GiB wired GPU RAM & >1s startup!
 
         std::fprintf(stderr,
                      "[gemma4] Engine ready: %u slots x %u ctx (SWA ring=%u, KV+scratch=%.2f GiB), Ultra=%d(SK=%u/%u/%u,DF=%u,BN16=%d,BR=%u), DFlash2=%s "
@@ -616,6 +619,117 @@ public:
         save_prefix_snapshot(slot);
     }
 
+    bool has_prefix_hit(const std::vector<int32_t>& prompt) const {
+        uint32_t plen = (uint32_t)prompt.size();
+        if (plen <= 1u) return false;
+        for (const auto& sn : prefix_cache_) {
+            uint32_t lim = std::min<uint32_t>(sn.len, plen - 1u);
+            if (lim < 64u) continue;
+            uint32_t lcp = 0u;
+            while (lcp < lim && sn.tokens[lcp] == prompt[lcp]) ++lcp;
+            uint32_t swa_need = (lcp > Gemma4Config::SWA_WINDOW) ? (lcp - Gemma4Config::SWA_WINDOW) : 0u;
+            uint32_t sn_swa_start = sn.len - sn.swa_len;
+            if (lcp >= 64u && swa_need >= sn_swa_start) return true;
+        }
+        return false;
+    }
+
+    // Move 37 R6: Multi-Slot Batched Short-Prompt Cold Prefill (2..8 simultaneous slots in ONE GPU pass!)
+    void prefill_batch_cold(
+        const int32_t* slots,
+        const std::vector<const std::vector<int32_t>*>& prompts,
+        bool want_dflash,
+        const float* temps, const int32_t* top_ks, const float* top_ps, uint64_t* rngs,
+        int32_t* out_first_toks
+    ) {
+        uint32_t n_req = (uint32_t)prompts.size();
+        if (n_req == 0u) return;
+        flush_all_pending();
+
+        uint32_t off[MAX_SLOTS] = {};
+        uint32_t cnt[MAX_SLOTS] = {};
+        uint32_t B_tot = 0u;
+        int32_t*  tok_p = static_cast<int32_t*>(s_tok_ids_.cpu_ptr);
+        int32_t*  sl_p  = static_cast<int32_t*>(s_slot_ids_.cpu_ptr);
+        uint32_t* ps_p  = static_cast<uint32_t*>(s_pos_ids_.cpu_ptr);
+
+        uint32_t bat_tk = 0u;
+        bool all_tk_ok = true;
+        for (uint32_t i = 0; i < n_req; ++i) {
+            int slot = slots[i];
+            reset_slot(slot);
+            const auto& pr = *prompts[i];
+            uint32_t plen = (uint32_t)pr.size();
+            off[i] = B_tot;
+            cnt[i] = plen;
+            std::memcpy(tok_p + B_tot, pr.data(), plen * sizeof(int32_t));
+            for (uint32_t k = 0; k < plen; ++k) {
+                sl_p[B_tot + k] = slot;
+                ps_p[B_tot + k] = k;
+            }
+            B_tot += plen;
+            if (temps[i] > 0.0f) {
+                if (top_ks[i] >= 1 && (uint32_t)top_ks[i] <= gpu_topk_max_k_) bat_tk = std::max(bat_tk, (uint32_t)top_ks[i]);
+                else all_tk_ok = false;
+            }
+        }
+        if (!all_tk_ok) bat_tk = 0u;
+        bool do_df = want_dflash && dflash_enabled_;
+
+        mm_cmd_begin(ctx_);
+        mm_enc_begin(ctx_);
+        enc_embed_mlx8(s_tok_ids_.gpu_addr, s_hidden_.gpu_addr, B_tot, Gemma4Config::EMBED_SCALE);
+        mm_enc_barrier(ctx_);
+
+        for (int l = 0; l < (int)Gemma4Config::NUM_LAYERS; ++l) {
+            encode_one_layer(l, B_tot, 1u, slots[0], 0u, false, false, 0u, 0u);
+            if (do_df) maybe_capture_tap(l, B_tot);
+        }
+
+        constexpr uint32_t H = Gemma4Config::H;
+        for (uint32_t i = 0; i < n_req; ++i) {
+            uint32_t last_r = off[i] + cnt[i] - 1u;
+            mm_enc_copy_buf(ctx_, s_hidden_.buf, s_hidden_.offset + (size_t)last_r * H * 2,
+                            s_proj_.buf, s_proj_.offset + (size_t)i * H * 2, (size_t)H * 2);
+        }
+        mm_enc_barrier(ctx_);
+
+        if (n_req <= gemv_max_b_) enc_rms_norm_hsum(s_proj_.gpu_addr, weights_.final_norm.gpu_addr, s_norm_.gpu_addr, n_req, H);
+        else                      enc_rms_norm(s_proj_.gpu_addr, weights_.final_norm.gpu_addr, s_norm_.gpu_addr, n_req, H);
+        mm_enc_barrier(ctx_);
+        if (n_req <= gemv_max_b_) enc_mlx8_linear_nohsum(s_norm_.gpu_addr, weights_.embed_tokens, 0, s_logits_.gpu_addr, n_req, 4u);
+        else                      enc_mlx8_linear(s_norm_.gpu_addr, weights_.embed_tokens, 0, s_logits_.gpu_addr, n_req, 4u);
+        mm_enc_barrier(ctx_);
+        if (bat_tk > 0u) enc_topk_dyn(s_logits_.gpu_addr, s_out_tok_.gpu_addr, n_req, bat_tk);
+        else { last_topk_k_ = 0u; enc_argmax(s_logits_.gpu_addr, s_out_tok_.gpu_addr, s_out_margin_.gpu_addr, n_req); }
+        mm_enc_end(ctx_);
+        mm_cmd_submit_and_wait(ctx_, nullptr);
+
+        const int32_t* argmax_p = static_cast<const int32_t*>(s_out_tok_.cpu_ptr);
+        for (uint32_t i = 0; i < n_req; ++i) {
+            int slot = slots[i];
+            const auto& pr = *prompts[i];
+            uint32_t plen = cnt[i];
+            slot_seq_len_[slot] = plen;
+            slot_max_written_[slot] = plen;
+            slot_tokens_[slot] = pr;
+            pending_snap_slot_[slot] = (plen >= 128u);
+            if (do_df) {
+                pending_df_row_off_[slot] = off[i];
+                pending_df_pos_[slot] = 0u;
+                pending_df_cnt_[slot] = plen;
+                slot_df_start_[slot] = 0u;
+                slot_df_len_[slot] = plen;
+            }
+            int32_t tok = argmax_p[i];
+            if (temps[i] > 0.0f) {
+                auto dist = build_row_dist(i, temps[i], top_ks[i], top_ps[i], tok);
+                tok = sample_dist(dist, rngs[i]);
+            }
+            out_first_toks[i] = tok;
+        }
+    }
+
     // Standard single-token or multi-slot autoregressive decode (1 token/slot)
     void forward_batch_decode(const int32_t* slots, const int32_t* toks, uint32_t B, int32_t* next_toks_out) {
         flush_all_pending();
@@ -824,21 +938,22 @@ public:
                 float inv_s = (float)(1.0 / sum_p);
                 for (auto& kv : q_dists[0][sk].items) kv.second *= inv_s;
                 filter_top_p_inplace(q_dists[0][sk], top_p);
+                uint32_t qn = (uint32_t)q_dists[0][sk].items.size();
                 float u = rand_u01(rng), acc_p = 0.0f;
-                uint32_t pick = TOPK - 1u;
-                for (uint32_t c = 0; c < TOPK; ++c) {
+                uint32_t pick = qn - 1u;
+                for (uint32_t c = 0; c < qn; ++c) {
                     acc_p += q_dists[0][sk].items[c].second;
                     if (u < acc_p) { pick = c; break; }
                 }
                 int32_t chosen = q_dists[0][sk].items[pick].first;
                 branches[0][1u + sk] = chosen;
                 p_raw[sk] = (double)q_dists[0][sk].items[pick].second;
-                // Simpson collision index sum(q_c^2) for accurate Leviathan-Chen T>0 acceptance estimate!
+                // Simpson collision index for accurate Leviathan-Chen T>0 acceptance estimate!
                 double simpson = 0.0;
                 for (const auto& kv : q_dists[0][sk].items) simpson += (double)kv.second * (double)kv.second;
                 slot_confs[sk] = std::clamp(0.20 + 0.80 * simpson, 0.15, 0.99);
                 int ai = 0;
-                for (uint32_t c = 0; c < TOPK && ai < 2; ++c) {
+                for (uint32_t c = 0; c < qn && ai < 2; ++c) {
                     if (q_dists[0][sk].items[c].first != chosen) {
                         alt_ids[sk][ai] = q_dists[0][sk].items[c].first;
                         alt_probs[sk][ai] = (double)q_dists[0][sk].items[c].second;
@@ -945,9 +1060,10 @@ public:
                     float inv_s = (float)(1.0 / sum_p);
                     for (auto& kv : q_dists[bi][sk].items) kv.second *= inv_s;
                     filter_top_p_inplace(q_dists[bi][sk], top_p);
+                    uint32_t qn = (uint32_t)q_dists[bi][sk].items.size();
                     float u = rand_u01(br_rng), acc_p = 0.0f;
-                    uint32_t pick = TOPK - 1u;
-                    for (uint32_t c = 0; c < TOPK; ++c) {
+                    uint32_t pick = qn - 1u;
+                    for (uint32_t c = 0; c < qn; ++c) {
                         acc_p += q_dists[bi][sk].items[c].second;
                         if (u < acc_p) { pick = c; break; }
                     }
@@ -1231,15 +1347,19 @@ public:
                     }
                     float inv_s = (float)(1.0 / sum_p);
                     for (auto& kv : q_dists[s][sk].items) kv.second *= inv_s;
+                    std::sort(q_dists[s][sk].items.begin(), q_dists[s][sk].items.end(),
+                              [](const auto& a, const auto& b) { return a.second > b.second; });
                     filter_top_p_inplace(q_dists[s][sk], top_ps[s]);
+                    uint32_t qn = (uint32_t)q_dists[s][sk].items.size();
                     float u = rand_u01(rngs[s]), acc_p = 0.0f;
-                    uint32_t pick = TOPK - 1u;
-                    for (uint32_t c = 0; c < TOPK; ++c) {
+                    uint32_t pick = qn - 1u;
+                    for (uint32_t c = 0; c < qn; ++c) {
                         acc_p += q_dists[s][sk].items[c].second;
                         if (u < acc_p) { pick = c; break; }
                     }
-                    block_toks[s * BS + 1u + sk] = cids[pick];
-                    prev_tok = cids[pick];
+                    int32_t chosen = q_dists[s][sk].items[pick].first;
+                    block_toks[s * BS + 1u + sk] = chosen;
+                    prev_tok = chosen;
                     double simpson = 0.0;
                     for (const auto& kv : q_dists[s][sk].items) simpson += (double)kv.second * (double)kv.second;
                     slot_confs[s][sk] = std::clamp(0.20 + 0.80 * simpson, 0.15, 0.99);
@@ -1251,7 +1371,9 @@ public:
         uint32_t ks[MAX_SLOTS];
         uint32_t bs_arr[MAX_SLOTS];
         uint32_t off_arr[MAX_SLOTS];
-        for (uint32_t s = 0; s < B_streams; ++s) ks[s] = K;
+        const uint32_t max_bt = (B_streams > 4u) ? std::min(B_streams * BS, std::max(B_streams * 2u, c8_max_b_)) : (B_streams * BS);
+        const uint32_t def_k  = std::min(K, std::max(1u, (max_bt / B_streams) - 1u));
+        for (uint32_t s = 0; s < B_streams; ++s) ks[s] = def_k;
 
         if (batch_bayes_pruner_ && bayes_pruner_ && dflash_tau_ <= 0.0f) {
             double marg[MAX_SLOTS][K];
@@ -1278,7 +1400,7 @@ public:
                     bt += 2u;
                 }
                 double best_rate = exp_tot / std::max(t_draft_batch_ema_ + t_verify_batch_ema_[bt], 1.0);
-                while (bt < B_streams * BS) {
+                while (bt < max_bt) {
                     int best_s = -1;
                     double best_m = -1.0;
                     for (uint32_t s = 0; s < B_streams; ++s) {
@@ -1305,6 +1427,7 @@ public:
                 for (uint32_t k = 1u; k <= K; ++k) {
                     for (uint32_t s = 0; s < B_streams; ++s) exp_tot += marg[s][k - 1u];
                     uint32_t bt = B_streams * (1u + k);
+                    if (bt > max_bt) break;
                     double rate = exp_tot / std::max(t_draft_batch_ema_ + t_verify_batch_ema_[bt], 1.0);
                     if (rate > best_rate) { best_rate = rate; best_k = k; }
                 }
@@ -1832,9 +1955,9 @@ private:
             s_df_mlp_u_        = s_arena_->alloc((size_t)DF_MAX_B * Gemma4Config::DF_INTER * 2);
             s_df_pred_h_       = s_arena_->alloc((size_t)DF_MAX_K * H * 2);
             s_df_pos_ids_      = s_arena_->alloc((size_t)DF_MAX_B * sizeof(uint32_t));
-            s_df_ing_rows_     = s_arena_->alloc((size_t)DF_MAX_B * sizeof(uint32_t));
-            s_df_ing_slots_    = s_arena_->alloc((size_t)DF_MAX_B * sizeof(int32_t));
-            s_df_ing_pos_      = s_arena_->alloc((size_t)DF_MAX_B * sizeof(uint32_t));
+            s_df_ing_rows_     = s_arena_->alloc((size_t)PREFILL_CHUNK * sizeof(uint32_t));
+            s_df_ing_slots_    = s_arena_->alloc((size_t)PREFILL_CHUNK * sizeof(int32_t));
+            s_df_ing_pos_      = s_arena_->alloc((size_t)PREFILL_CHUNK * sizeof(uint32_t));
             s_df_stream_slots_ = s_arena_->alloc((size_t)MAX_SLOTS * sizeof(int32_t));
             s_df_ctx_ends_     = s_arena_->alloc((size_t)MAX_SLOTS * sizeof(uint32_t));
             s_df_ctx_starts_   = s_arena_->alloc((size_t)MAX_SLOTS * sizeof(uint32_t));
@@ -2335,9 +2458,9 @@ private:
     }
 
     static constexpr uint64_t TOPK_PART_VAL_OFF = 0ull;
-    static constexpr uint64_t TOPK_PART_ID_OFF  = 4ull << 20;
-    static constexpr uint64_t TOPK_OUT_VAL_OFF  = 8ull << 20;
-    static constexpr uint64_t TOPK_OUT_ID_OFF   = (8ull << 20) + (16ull << 10);
+    static constexpr uint64_t TOPK_PART_ID_OFF  = 8ull << 20;
+    static constexpr uint64_t TOPK_OUT_VAL_OFF  = 16ull << 20;
+    static constexpr uint64_t TOPK_OUT_ID_OFF   = (16ull << 20) + (64ull << 10);
 
     void enc_topk_dyn(uint64_t logits, uint64_t argmax_out, uint32_t B, uint32_t K) {
         uint32_t V = Gemma4Config::VOCAB_SIZE;
@@ -2391,7 +2514,7 @@ private:
         else                  enc_rms_norm(s_hidden_.gpu_addr, L.input_norm.gpu_addr, s_norm_.gpu_addr, B, H);
         mm_enc_barrier(ctx_);
 
-        const bool use_int8_pf = (use_prefill_nax && prefill_mode_ >= 2 && B >= 64u);
+        const bool use_int8_pf = (prefill_mode_ >= 2 && B >= 64u);
         // 2. QKV (or QK for FA) projection
         if (B <= gemv_max_b_) {
             enc_mlx8_linear_nohsum(s_norm_.gpu_addr, L.qkv_proj, 0, s_qkv_.gpu_addr, B, 1u);
@@ -3034,7 +3157,7 @@ private:
             if (pending_df_cnt_[s] > 0) { active_slots++; last_s = s; total_cnt += pending_df_cnt_[s]; }
         }
         if (active_slots == 0) return;
-        if (active_slots == 1 || total_cnt > MAX_SLOTS * Gemma4Config::DF_BLOCK) {
+        if (active_slots == 1 || total_cnt > PREFILL_CHUNK) {
             for (uint32_t s = 0; s < num_slots_; ++s) {
                 if (pending_df_cnt_[s] > 0) {
                     encode_dflash_ingest((int)s, pending_df_row_off_[s], pending_df_cnt_[s], pending_df_pos_[s]);
@@ -3664,11 +3787,16 @@ private:
     double t_ver_2_ema_ = 88.7;
     double t_ver_3_ema_ = 98.5;
     double t_ver_4_ema_ = 108.9;
-    double t_verify_batch_ema_[33] = {
+    uint32_t c8_max_b_ = 32u;
+    double t_verify_batch_ema_[65] = {
         0.0, 65.5, 67.5, 70.5, 74.7, 78.0, 78.8, 79.6, 80.4,
         82.0, 83.2, 84.4, 85.4, 86.2, 87.0, 87.8, 88.6,
         92.0, 93.4, 94.8, 96.2, 97.4, 98.6, 99.8, 101.0,
-        102.0, 103.0, 104.0, 105.0, 106.0, 107.0, 108.0, 108.9
+        102.0, 103.0, 104.0, 105.0, 106.0, 107.0, 108.0, 108.9,
+        111.0, 112.5, 114.0, 115.5, 117.0, 118.5, 120.0, 121.5,
+        123.0, 124.5, 126.0, 127.5, 129.0, 130.5, 132.0, 133.5,
+        135.0, 136.5, 138.0, 139.5, 141.0, 142.5, 144.0, 145.5,
+        147.0, 148.5, 150.0, 151.5, 153.0, 154.5, 156.0, 157.5
     };
     double slot_acc_num_[7]   = {16.0, 16.0, 16.0, 16.0, 16.0, 16.0, 16.0};
     double slot_conf_den_[7]  = {16.0, 16.0, 16.0, 16.0, 16.0, 16.0, 16.0};

@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Lightweight prompt-only Jinja chat template + HF tokenizer sidecar for gemma4-http.
 Never touched during decode or SSE streaming (0% CPU & 0 GIL during generation).
+Move 37 R6: Exact full-prompt + <turn|>\n<|turn> turn-boundary LRU tokenizer cache (100% bit-exact!).
 Supports OpenAI /v1/chat/completions, OpenAI /v1/completions, and Anthropic /v1/messages.
 """
+from collections import OrderedDict
 import json
 import sys
 from pathlib import Path
@@ -10,11 +12,51 @@ from transformers import AutoTokenizer
 
 TOK_CHANNEL_OPEN = 100
 TOK_CHANNEL_CLOSE = 101
+MAX_CACHE = 16
 
 
 def main():
     model_dir = Path(sys.argv[1])
     tok = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=True)
+    full_cache = OrderedDict()
+    pref_cache = OrderedDict()
+
+    def put_lru(cache, key, val):
+        cache[key] = val
+        cache.move_to_end(key)
+        while len(cache) > MAX_CACHE:
+            cache.popitem(last=False)
+
+    def encode_cached(text):
+        hit = full_cache.get(text)
+        if hit is not None:
+            full_cache.move_to_end(text)
+            return hit
+        best_p = None
+        best_ids = None
+        for p_str, p_ids in pref_cache.items():
+            if text.startswith(p_str) and (best_p is None or len(p_str) > len(best_p)):
+                best_p = p_str
+                best_ids = p_ids
+        if best_p is not None:
+            pref_cache.move_to_end(best_p)
+            tail = text[len(best_p):]
+            ids = best_ids + (tok.encode(tail, add_special_tokens=False) if tail else [])
+        else:
+            ids = tok.encode(text, add_special_tokens=False)
+        put_lru(full_cache, text, ids)
+        if len(ids) >= 256:
+            for sep, keep in [("<turn|>\n<|turn>", "<turn|>\n"), ("<end_of_turn>\n<start_of_turn>", "<end_of_turn>\n")]:
+                sp = text.rfind(sep)
+                if sp > 0:
+                    p_str = text[:sp + len(keep)]
+                    if p_str not in pref_cache:
+                        p_ids = tok.encode(p_str, add_special_tokens=False)
+                        if len(p_ids) <= len(ids) and ids[:len(p_ids)] == p_ids:
+                            put_lru(pref_cache, p_str, p_ids)
+                    break
+        return ids
+
     sys.stdout.write("READY\n")
     sys.stdout.flush()
     for line in sys.stdin:
@@ -34,7 +76,7 @@ def main():
                 prompt = body.get("prompt", "")
                 if isinstance(prompt, list):
                     prompt = prompt[0] if prompt else ""
-                ids = tok.encode(str(prompt), add_special_tokens=False)
+                ids = list(encode_cached(str(prompt)))
                 if tok.bos_token_id is not None and (not ids or ids[0] != tok.bos_token_id):
                     ids = [tok.bos_token_id] + ids
                 in_thinking = False
@@ -81,7 +123,7 @@ def main():
                     enable_thinking=enable_thinking,
                     **kw,
                 )
-                ids = tok.encode(rendered, add_special_tokens=False)
+                ids = encode_cached(rendered)
                 tail = ids[-4:] if len(ids) >= 4 else ids
                 in_thinking = (TOK_CHANNEL_OPEN in tail and TOK_CHANNEL_CLOSE not in tail)
 
