@@ -109,11 +109,50 @@ def main():
                 for m in messages:
                     role = m.get("role", "user")
                     content = m.get("content", "")
-                    if isinstance(content, list):
+                    if content is None:
+                        content = ""
+                    elif isinstance(content, list):
                         content = "".join(
                             p.get("text", "") if isinstance(p, dict) else str(p) for p in content
                         )
-                    norm_msgs.append({"role": role, "content": content})
+                    nm = {"role": role, "content": content}
+                    if m.get("name") is not None:
+                        nm["name"] = m["name"]
+                    if m.get("tool_call_id") is not None:
+                        nm["tool_call_id"] = m["tool_call_id"]
+                    if m.get("thinking") is not None:
+                        nm["thinking"] = m["thinking"]
+                    elif m.get("reasoning_content") is not None:
+                        nm["thinking"] = m["reasoning_content"]
+                    tcs = m.get("tool_calls")
+                    if isinstance(tcs, list) and tcs:
+                        new_tcs = []
+                        for tc in tcs:
+                            if not isinstance(tc, dict):
+                                continue
+                            ntc = dict(tc)
+                            fn = ntc.get("function")
+                            if isinstance(fn, dict):
+                                nfn = dict(fn)
+                                args = nfn.get("arguments")
+                                if isinstance(args, str):
+                                    s = args.strip()
+                                    if not s:
+                                        nfn["arguments"] = {}
+                                    else:
+                                        try:
+                                            parsed = json.loads(s)
+                                            nfn["arguments"] = parsed if isinstance(parsed, dict) else {"value": parsed}
+                                        except Exception:
+                                            nfn["arguments"] = {"raw": args}
+                                elif args is None:
+                                    nfn["arguments"] = {}
+                                elif not isinstance(args, dict):
+                                    nfn["arguments"] = {"value": args}
+                                ntc["function"] = nfn
+                            new_tcs.append(ntc)
+                        nm["tool_calls"] = new_tcs
+                    norm_msgs.append(nm)
 
                 kw = dict(body.get("chat_template_kwargs") or {})
                 if endpoint == "anthropic":
