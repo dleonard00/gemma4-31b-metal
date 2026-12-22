@@ -1,5 +1,7 @@
 # gemma4-31b-metal
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 A custom C++20 and Apple Metal 4.1 inference engine and native HTTP server for **[`mlx-community/gemma-4-31b-it-8bit`](https://huggingface.co/mlx-community/gemma-4-31b-it-8bit)**, built and optimized specifically for a **single Apple M5 Ultra Mac Studio (512 GB unified memory)**.
 
 Gemma 4 31B is a dense 31-billion-parameter model (~33 GB in Apple's 8-bit **MLX** quantized format) combining sliding-window and global attention with built-in reasoning channels. Paired with **[`RedHatAI/gemma-4-31B-it-speculator.dflash2`](https://huggingface.co/RedHatAI/gemma-4-31B-it-speculator.dflash2)** (**DFlash2**, a lightweight companion draft model that proposes upcoming tokens for parallel verification) and zero-cost prompt-lookup drafting, this engine achieves **4.2x faster single-user generation**, **20.5x faster code edits**, **+42% faster prompt reading**, and **16 simultaneous users**—all 100% mathematically lossless, with drop-in readiness for **SoloSpec** (NVIDIA's upcoming self-drafting adapter).
@@ -118,4 +120,4 @@ curl -s http://127.0.0.1:8113/v1/messages \
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) ([the-shop/mitnc](https://github.com/the-shop/mitnc)). Model weights remain subject to their respective upstream licenses.
