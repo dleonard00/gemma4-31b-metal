@@ -55,25 +55,25 @@
   <text x="779.0" y="144" class="font badge-txt">4.2x faster</text>
   <rect x="16" y="180" width="828" height="70" rx="8" fill="#161f2e" fill-opacity="0.55"/>
   <text x="28" y="208" class="font row-label">Code &amp; File Editing</text>
-  <text x="28" y="226" class="font row-sub">vs stock 1-user decode</text>
+  <text x="28" y="226" class="font row-sub">Verbatim edit decode</text>
   <rect x="256" y="193" width="328" height="15" rx="4" fill="#1e293b"/>
   <rect x="256" y="216" width="328" height="18" rx="4" fill="#1e293b"/>
-  <rect x="256" y="193" width="16.0" height="15" rx="4" fill="url(#baseGrad)"/>
-  <text x="598" y="205" class="font val-base">22.3 tokens/s</text>
+  <rect x="256" y="193" width="46.5" height="15" rx="4" fill="url(#baseGrad)"/>
+  <text x="598" y="205" class="font val-base">65.0 tokens/s</text>
   <rect x="256" y="216" width="328.0" height="18" rx="4" fill="url(#accentGrad)"/>
   <text x="598" y="229" class="font val-curr">458.0 tokens/s</text>
   <rect x="724" y="200" width="110" height="28" rx="14" fill="url(#badgeGrad)" stroke="#10b981" stroke-opacity="0.45" stroke-width="1"/>
-  <text x="779.0" y="218" class="font badge-txt">20.5x faster</text>
+  <text x="779.0" y="218" class="font badge-txt">7.0x faster</text>
   <text x="28" y="282" class="font row-label">16 Simultaneous Users</text>
-  <text x="28" y="300" class="font row-sub">vs stock 1-user server</text>
+  <text x="28" y="300" class="font row-sub">End-to-end (16 vs 16 users)</text>
   <rect x="256" y="267" width="328" height="15" rx="4" fill="#1e293b"/>
   <rect x="256" y="290" width="328" height="18" rx="4" fill="#1e293b"/>
-  <rect x="256" y="267" width="18.4" height="15" rx="4" fill="url(#baseGrad)"/>
-  <text x="598" y="279" class="font val-base">22.3 tokens/s</text>
+  <rect x="256" y="267" width="146.0" height="15" rx="4" fill="url(#baseGrad)"/>
+  <text x="598" y="279" class="font val-base">177.1 tokens/s</text>
   <rect x="256" y="290" width="328.0" height="18" rx="4" fill="url(#accentGrad)"/>
   <text x="598" y="303" class="font val-curr">397.8 tokens/s</text>
   <rect x="724" y="274" width="110" height="28" rx="14" fill="url(#badgeGrad)" stroke="#10b981" stroke-opacity="0.45" stroke-width="1"/>
-  <text x="779.0" y="292" class="font badge-txt">17.8x faster</text>
+  <text x="779.0" y="292" class="font badge-txt">2.2x faster</text>
   <rect x="16" y="328" width="828" height="70" rx="8" fill="#161f2e" fill-opacity="0.55"/>
   <text x="28" y="356" class="font row-label">4.5K Prompt Reading</text>
   <text x="28" y="374" class="font row-sub">Cold prompt processing</text>
