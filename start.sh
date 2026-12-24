@@ -4,23 +4,14 @@ set -euo pipefail
 
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 DIR="$(cd "$(dirname "$0")" && pwd)"
+if [[ -f "$DIR/.env" ]]; then set -a; source "$DIR/.env"; set +a; fi
 cd "$DIR"
 
 HOST="${GEMMA4_HOST:-${HOST:-0.0.0.0}}"
 PORT="${GEMMA4_PORT:-${PORT:-8113}}"
 MAX_CTX="${GEMMA4_MAX_CTX:-${MAX_CTX:-32768}}"
-if [[ -n "${GEMMA4_MODEL_DIR:-}" ]]; then MODEL_DIR="$GEMMA4_MODEL_DIR"
-elif [[ -n "${MODEL_DIR:-}" ]]; then MODEL_DIR="$MODEL_DIR"
-elif [[ -d "/Users/Shared/ai/models/mlx-serve/mlx-community/gemma-4-31b-it-8bit" ]]; then MODEL_DIR="/Users/Shared/ai/models/mlx-serve/mlx-community/gemma-4-31b-it-8bit"
-elif [[ -d "$HOME/apps/ai/models/mlx-serve/mlx-community/gemma-4-31b-it-8bit" ]]; then MODEL_DIR="$HOME/apps/ai/models/mlx-serve/mlx-community/gemma-4-31b-it-8bit"
-elif [[ -d "$HOME/apps/ai/models/mlx-community/gemma-4-31b-it-8bit" ]]; then MODEL_DIR="$HOME/apps/ai/models/mlx-community/gemma-4-31b-it-8bit"
-else MODEL_DIR="$HOME/models/mlx-community/gemma-4-31b-it-8bit"; fi
-
-if [[ -n "${GEMMA4_DFLASH_DIR:-}" ]]; then DFLASH_DIR="$GEMMA4_DFLASH_DIR"
-elif [[ -n "${DRAFT_DIR:-}" ]]; then DFLASH_DIR="$DRAFT_DIR"
-elif [[ -d "/Users/Shared/ai/models/RedHatAI/gemma-4-31B-it-speculator.dflash2" ]]; then DFLASH_DIR="/Users/Shared/ai/models/RedHatAI/gemma-4-31B-it-speculator.dflash2"
-elif [[ -d "$HOME/apps/ai/models/RedHatAI/gemma-4-31B-it-speculator.dflash2" ]]; then DFLASH_DIR="$HOME/apps/ai/models/RedHatAI/gemma-4-31B-it-speculator.dflash2"
-else DFLASH_DIR="$HOME/models/RedHatAI/gemma-4-31B-it-speculator.dflash2"; fi
+MODEL_DIR="${GEMMA4_MODEL_DIR:-${MODEL_DIR:-$HOME/models/mlx-community/gemma-4-31b-it-8bit}}"
+DFLASH_DIR="${GEMMA4_DFLASH_DIR:-${DRAFT_DIR:-$HOME/models/RedHatAI/gemma-4-31B-it-speculator.dflash2}}"
 
 PYTHON_BIN="${GEMMA4_PYTHON:-${DIR}/.venv/bin/python}"
 HTTP_BIN="${DIR}/build/gemma4-http"
