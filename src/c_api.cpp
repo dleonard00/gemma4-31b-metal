@@ -66,6 +66,7 @@ int32_t gemma4_slot_prefill(
     auto& r = h->rt[slot];
     r.active = true; r.temp = temp; r.top_k = top_k; r.top_p = top_p;
     r.rng = seed ? seed : (0x9E3779B97F4A7C15ull ^ (uint64_t)prompt_len);
+    h->eng.set_slot_busy(slot, true);
 
     std::vector<int32_t> prompt(prompt_ids, prompt_ids + prompt_len);
     uint32_t cached = 0;
@@ -73,6 +74,11 @@ int32_t gemma4_slot_prefill(
     int32_t first_tok = h->eng.prefill_slot_cached(
         slot, prompt, h->eng.dflash_enabled(), temp, top_k, top_p, r.rng, &cached, &pms
     );
+    if (first_tok < 0) {
+        r.active = false;
+        h->eng.set_slot_busy(slot, false);
+        return -3;
+    }
     r.cur_tok = first_tok;
     if (cached_tokens_out) *cached_tokens_out = cached;
     if (prefill_ms_out) *prefill_ms_out = pms;
@@ -87,7 +93,9 @@ void gemma4_slot_save_prefix(void* handle, int32_t slot) {
 
 void gemma4_slot_release(void* handle, int32_t slot) {
     if (!handle || slot < 0 || slot >= (int32_t)gemma4::Gemma4Engine::MAX_SLOTS) return;
-    static_cast<Gemma4Handle*>(handle)->rt[slot].active = false;
+    auto* h = static_cast<Gemma4Handle*>(handle);
+    h->rt[slot].active = false;
+    h->eng.set_slot_busy(slot, false);
 }
 
 int32_t gemma4_step_c1(void* handle, int32_t slot, int32_t rem_tokens,

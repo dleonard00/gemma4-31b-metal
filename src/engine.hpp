@@ -9,8 +9,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <numeric>
+#include <queue>
 #include <string>
 #include <thread>
 #include <utility>
@@ -23,6 +25,7 @@
 namespace gemma4 {
 
 struct EmbedMlx8Params { uint32_t B, H; float scale; };
+struct MmScatterParams { uint32_t n_mm, H; float scale; };
 struct RmsNormParams { uint32_t B, D; float eps; };
 struct PostAddPreNormParams { uint32_t B, D, flags; float eps; };
 struct PostAddPreNormSkParams { uint32_t B, D, flags, sk; float eps; };
@@ -46,13 +49,13 @@ struct G4SwaPrepParams {
 };
 struct G4SwaAttnParams { uint32_t B, start_pos, slot, q_heads, kv_heads, window, ring_cap, slot_stride; };
 struct G4FaPrepParams {
-    uint32_t B, q_heads, kv_heads, qkv_dim, max_ctx, q_head_major, slot_stride;
+    uint32_t B, q_heads, kv_heads, qkv_dim, max_pages, q_head_major, pad0;
     float rope_theta, eps;
 };
 struct G4SwaSkParams { uint32_t B, start_pos, slot, q_heads, kv_heads, window, ring_cap, slot_stride, split_k; };
-struct G4FaSkParams  { uint32_t B, start_pos, slot, q_heads, kv_heads, max_ctx, slot_stride, split_k; };
+struct G4FaSkParams  { uint32_t B, start_pos, slot, q_heads, kv_heads, max_pages, split_k, pad0; };
 struct G4SkRedParams { uint32_t B, q_heads, head_dim, split_k; };
-struct G4FaAttnParams { uint32_t B, start_pos, slot, q_heads, kv_heads, max_ctx, slot_stride; };
+struct G4FaAttnParams { uint32_t B, start_pos, slot, q_heads, kv_heads, max_pages, pad0; };
 struct DFlashConcatParams { uint32_t B, H; };
 struct DraftConvParams { uint32_t B, H, group_size, num_groups, block_size, side, has_norm; float eps; };
 struct DFlash2HeadParams { uint32_t B, n_heads, start_pos, write_kv, ring_cap; float eps, rope_theta; };
@@ -81,14 +84,29 @@ struct PrefixSnapshot {
     uint32_t df_start = 0;
 };
 
+struct MMPrefillInput {
+    std::vector<int32_t> input_ids;
+    std::vector<int32_t> mm_positions;
+    std::vector<uint16_t> mm_embeds_bf16;
+    uint32_t hidden_size = 0;
+    bool embeds_post_scale = true;
+    std::vector<std::pair<int32_t, int32_t>> bidir_spans;
+};
+
 class Gemma4Engine {
 public:
-    static constexpr uint32_t MAX_SLOTS     = 16;
-    static constexpr uint32_t PREFILL_CHUNK = 2560;
-    static constexpr uint32_t MAX_B         = 2560;
-    static constexpr uint32_t MAX_VERIFY_B  = 64;
-    static constexpr uint32_t DF_RING       = 2048;
-    static constexpr uint32_t DF_PF_WIN     = 512;
+    static constexpr uint32_t MAX_SLOTS       = 16;
+    static constexpr uint32_t PREFILL_CHUNK   = 2560;
+    static constexpr uint32_t MAX_B           = 2560;
+    static constexpr uint32_t MAX_VERIFY_B    = 64;
+    static constexpr uint32_t DF_RING         = 2048;
+    static constexpr uint32_t DF_PF_WIN       = 512;
+    static constexpr uint32_t FA_PAGE_TOKENS  = 1024;
+    static constexpr uint32_t FA_PAGE_SHIFT   = 10;
+    static constexpr uint32_t FA_PAGE_MASK    = FA_PAGE_TOKENS - 1u;
+    static constexpr uint32_t FA_PAGE_ELEMS   = Gemma4Config::FA_KV_HEADS * FA_PAGE_TOKENS * Gemma4Config::FA_HEAD_DIM;
+    static constexpr uint32_t INVALID_FA_PAGE = 0xFFFFFFFFu;
+    static constexpr uint32_t PFX_MAX_CTX     = 32768u;
 
     ~Gemma4Engine() {
         if (at_) mm_argtable_destroy(at_);
@@ -96,14 +114,28 @@ public:
     }
 
     bool init(const std::string& model_dir, const std::string& metallib_path,
-              const std::string& dflash_dir = "", uint32_t max_ctx = 32768,
+              const std::string& dflash_dir = "", uint32_t max_ctx = 262144,
               uint32_t num_slots = MAX_SLOTS, const std::string& solospec_dir = "") {
         mm_set_qos_interactive();
-        max_ctx_ = max_ctx;
+        max_ctx_ = std::max<uint32_t>(FA_PAGE_TOKENS, max_ctx);
         num_slots_ = std::min(num_slots, MAX_SLOTS);
+        max_pages_per_slot_ = (max_ctx_ + FA_PAGE_TOKENS - 1u) / FA_PAGE_TOKENS;
+        pfx_max_ctx_ = std::min<uint32_t>(max_ctx_, PFX_MAX_CTX);
+        uint32_t max_all_pages = num_slots_ * max_pages_per_slot_;
+        // Default 512 pages (524,288 tokens = 40.0 GiB, identical to baseline 16x32K footprint!):
+        // dynamically serves 2x full 262K, 1x 262K + 15x 16K, or 16x 32K with +0.00 GiB cold phys_footprint!
+        uint32_t default_pool_pages = std::min<uint32_t>(max_all_pages, std::max<uint32_t>(512u, max_pages_per_slot_));
+        fa_pool_pages_ = default_pool_pages;
+        if (const char* env = std::getenv("GEMMA4_FA_POOL_TOKENS")) {
+            uint64_t pt = std::strtoull(env, nullptr, 10);
+            if (pt >= max_ctx_) {
+                uint32_t req_pages = (uint32_t)((pt + FA_PAGE_TOKENS - 1ull) / FA_PAGE_TOKENS);
+                fa_pool_pages_ = std::clamp(req_pages, max_pages_per_slot_, max_all_pages);
+            }
+        }
         ctx_ = mm_init(metallib_path.c_str());
         if (!ctx_) return false;
-        at_ = mm_argtable_create(ctx_, 12);
+        at_ = mm_argtable_create(ctx_, 16);
 
         if (const char* env = std::getenv("GEMMA4_NAX_128")) {
             use_nax_128_ = (std::atoi(env) != 0);
@@ -268,20 +300,21 @@ public:
         if (!weights_.load(model_dir, dflash_enabled_ ? dflash_dir : "", *w_arena_, is_ultra_ ? p_first_touch_ : nullptr)) return false;
         dflash_enabled_ = dflash_enabled_ && weights_.dflash.loaded;
 
-        size_t s_kv_est = (size_t)num_slots_ * (
-            (size_t)Gemma4Config::NUM_SWA_LAYERS * 2 * Gemma4Config::SWA_KV_HEADS * Gemma4Config::SWA_RING * Gemma4Config::SWA_HEAD_DIM * 2 +
-            (size_t)Gemma4Config::NUM_FA_LAYERS  * 2 * Gemma4Config::FA_KV_HEADS  * max_ctx_               * Gemma4Config::FA_HEAD_DIM  * 2 +
-            (size_t)Gemma4Config::DF_LAYERS      * 2 * DF_RING                    * Gemma4Config::DF_KV_HEADS * Gemma4Config::DF_HEAD_DIM * 2
-        );
+        size_t s_kv_est =
+            (size_t)num_slots_ * (size_t)Gemma4Config::NUM_SWA_LAYERS * 2 * Gemma4Config::SWA_KV_HEADS * Gemma4Config::SWA_RING * Gemma4Config::SWA_HEAD_DIM * 2 +
+            (size_t)fa_pool_pages_ * (size_t)Gemma4Config::NUM_FA_LAYERS * 2 * FA_PAGE_ELEMS * 2 +
+            (size_t)num_slots_ * (size_t)Gemma4Config::DF_LAYERS * 2 * DF_RING * Gemma4Config::DF_KV_HEADS * Gemma4Config::DF_HEAD_DIM * 2;
         size_t s_hint = s_kv_est + ((prefill_mode_ >= 2) ? 2688ull : 3072ull) * (1ull << 20);
         s_arena_ = std::make_unique<MetalArena>(ctx_, MetalArena::SLAB_SIZE, s_hint, false, false);
         alloc_state_and_scratch();
-        mm_residency_commit(ctx_); // Lazy GPU-demand KV faulting: saves ~45 GiB wired GPU RAM & >1s startup!
+        mm_residency_commit(ctx_); // Lazy GPU-demand KV faulting: saves ~110+ GiB wired GPU RAM & >1s startup!
 
         std::fprintf(stderr,
-                     "[gemma4] Engine ready: %u slots x %u ctx (SWA ring=%u, KV+scratch=%.2f GiB), Ultra=%d(SK=%u/%u/%u,DF=%u,BN16=%d,BR=%u), DFlash2=%s "
+                     "[gemma4] Engine ready: %u slots x %u ctx (SWA ring=%u, FA pool=%u pages/%u tok=%.1f GiB, KV+scratch=%.2f GiB virt), Ultra=%d(SK=%u/%u/%u,DF=%u,BN16=%d,BR=%u), DFlash2=%s "
                      "(taps=%d,%d,%d,%d,%d, df_emb_scale=%.3f, df_softcap=%d)\n",
                      num_slots_, max_ctx_, Gemma4Config::SWA_RING,
+                     fa_pool_pages_, fa_pool_pages_ * FA_PAGE_TOKENS,
+                     (double)((size_t)fa_pool_pages_ * Gemma4Config::NUM_FA_LAYERS * 2 * FA_PAGE_ELEMS * 2) / (1024.0 * 1024.0 * 1024.0),
                      (double)s_arena_->total_allocated_bytes() / (1024.0 * 1024.0 * 1024.0),
                      (int)is_ultra_, qkv_sk_, gu_sk_, od_sk_, df_sk_, (int)bn16_all_, max_tree_br_,
                      dflash_enabled_ ? "ON" : "OFF",
@@ -292,6 +325,68 @@ public:
 
     uint32_t max_ctx() const { return max_ctx_; }
     uint32_t num_slots() const { return num_slots_; }
+    uint32_t fa_pool_pages() const { return fa_pool_pages_; }
+    uint32_t fa_pool_tokens() const { return fa_pool_pages_ * FA_PAGE_TOKENS; }
+    uint32_t fa_free_pages() const { return (uint32_t)free_fa_pages_.size(); }
+    uint32_t fa_reclaimable_pages(int exclude_slot = -1) const {
+        uint32_t avail = (uint32_t)free_fa_pages_.size();
+        for (uint32_t s = 0; s < num_slots_; ++s) {
+            if ((int)s == exclude_slot) continue;
+            if (!slot_busy_[s]) avail += (uint32_t)slot_fa_pages_[s].size();
+        }
+        return avail;
+    }
+    void set_slot_busy(int slot, bool busy) {
+        if (slot < 0 || slot >= (int)num_slots_) return;
+        slot_busy_[slot] = busy;
+        slot_last_use_[slot] = ++slot_use_clock_;
+    }
+    void release_slot_fa_pages(int slot) {
+        if (slot < 0 || slot >= (int)num_slots_) return;
+        uint32_t* pt = static_cast<uint32_t*>(s_fa_page_table_.cpu_ptr) + (size_t)slot * max_pages_per_slot_;
+        for (uint32_t p = 0; p < (uint32_t)slot_fa_pages_[slot].size(); ++p) {
+            uint32_t phys = slot_fa_pages_[slot][p];
+            if (phys != INVALID_FA_PAGE) free_fa_pages_.push(phys);
+            if (p < max_pages_per_slot_) pt[p] = INVALID_FA_PAGE;
+        }
+        slot_fa_pages_[slot].clear();
+    }
+    bool ensure_fa_pages(int slot, uint32_t needed_tokens) {
+        if (slot < 0 || slot >= (int)num_slots_) return false;
+        if (needed_tokens > max_ctx_) return false;
+        slot_last_use_[slot] = ++slot_use_clock_;
+        uint32_t need_pages = (needed_tokens + FA_PAGE_TOKENS - 1u) / FA_PAGE_TOKENS;
+        if (need_pages == 0u) need_pages = 1u;
+        if (need_pages > max_pages_per_slot_) return false;
+
+        uint32_t have = (uint32_t)slot_fa_pages_[slot].size();
+        if (have >= need_pages) return true;
+        uint32_t delta = need_pages - have;
+
+        while (free_fa_pages_.size() < delta) {
+            int victim = -1;
+            uint64_t oldest = UINT64_MAX;
+            for (uint32_t s = 0; s < num_slots_; ++s) {
+                if ((int)s == slot || slot_busy_[s] || slot_fa_pages_[s].empty()) continue;
+                if (slot_last_use_[s] < oldest) {
+                    oldest = slot_last_use_[s];
+                    victim = (int)s;
+                }
+            }
+            if (victim < 0) return false;
+            reset_slot(victim);
+        }
+
+        uint32_t* pt = static_cast<uint32_t*>(s_fa_page_table_.cpu_ptr) + (size_t)slot * max_pages_per_slot_;
+        for (uint32_t p = have; p < need_pages; ++p) {
+            uint32_t phys = free_fa_pages_.top();
+            free_fa_pages_.pop();
+            slot_fa_pages_[slot].push_back(phys);
+            pt[p] = phys;
+        }
+        return true;
+    }
+
     uint32_t seq_len(int slot) const { return slot_seq_len_[slot]; }
     uint32_t df_len(int slot) const { return slot_df_len_[slot]; }
     bool is_ultra() const { return is_ultra_; }
@@ -311,6 +406,8 @@ public:
         ngram_cooldown_[slot] = 0u;
         ngram_streak_[slot] = 0u;
         pending_snap_slot_[slot] = false;
+        slot_has_mm_[slot] = false;
+        release_slot_fa_pages(slot);
     }
 
     const float* last_logits(uint32_t row = 0) const {
@@ -513,15 +610,16 @@ public:
         uint32_t matched = 0;
         bool same_slot_hit = false;
 
-        // 1. Zero-Copy Same-Slot LCP Reuse (0.00 ms restore when SWA ring is intact!)
-        if (!slot_tokens_[slot].empty() && slot_max_written_[slot] > 0 && plen > 1u) {
+        // 1. Zero-Copy Same-Slot LCP Reuse (0.00 ms restore when SWA ring is intact & text-only!)
+        if (!slot_has_mm_[slot] && !slot_tokens_[slot].empty() && slot_max_written_[slot] > 0 && plen > 1u) {
             uint32_t lim = std::min<uint32_t>((uint32_t)slot_tokens_[slot].size(), plen - 1u);
             uint32_t lcp = 0;
             while (lcp < lim && slot_tokens_[slot][lcp] == prompt[lcp]) ++lcp;
             uint32_t swa_need = (lcp > Gemma4Config::SWA_WINDOW) ? (lcp - Gemma4Config::SWA_WINDOW) : 0u;
             uint32_t swa_intact = (slot_max_written_[slot] > Gemma4Config::SWA_RING)
                                 ? (slot_max_written_[slot] - Gemma4Config::SWA_RING) : 0u;
-            if (lcp >= 64u && swa_need >= swa_intact) {
+            uint32_t need_pg = (lcp + FA_PAGE_TOKENS - 1u) / FA_PAGE_TOKENS;
+            if (lcp >= 64u && swa_need >= swa_intact && slot_fa_pages_[slot].size() >= need_pg) {
                 matched = lcp;
                 same_slot_hit = true;
             }
@@ -547,6 +645,10 @@ public:
 
         if (best_idx >= 0) {
             reset_slot(slot);
+            if (!ensure_fa_pages(slot, plen)) {
+                std::fprintf(stderr, "[gemma4] FA page pool exhausted on prefix restore (slot=%d plen=%u)\n", slot, plen);
+                return -1;
+            }
             restore_prefix_snapshot(slot, prefix_cache_[best_idx], matched);
             slot_seq_len_[slot] = matched;
             slot_max_written_[slot] = matched;
@@ -560,6 +662,10 @@ public:
                 slot_df_start_[slot] = matched;
             }
         } else if (same_slot_hit) {
+            if (!ensure_fa_pages(slot, plen)) {
+                std::fprintf(stderr, "[gemma4] FA page pool exhausted on same-slot reuse (slot=%d plen=%u)\n", slot, plen);
+                return -1;
+            }
             slot_seq_len_[slot] = matched;
             if (slot_df_len_[slot] >= matched) {
                 slot_df_len_[slot] = matched;
@@ -571,6 +677,10 @@ public:
             pending_snap_slot_[slot] = false;
         } else {
             reset_slot(slot);
+            if (!ensure_fa_pages(slot, plen)) {
+                std::fprintf(stderr, "[gemma4] FA page pool exhausted on cold prefill (slot=%d plen=%u)\n", slot, plen);
+                return -1;
+            }
         }
         if (cached_tokens_out) *cached_tokens_out = matched;
 
@@ -620,7 +730,145 @@ public:
         slot_seq_len_[slot] = plen;
         slot_max_written_[slot] = std::max(slot_max_written_[slot], plen);
         slot_tokens_[slot] = prompt;
-        pending_snap_slot_[slot] = (plen >= 128);
+        pending_snap_slot_[slot] = (plen >= 128u && plen <= pfx_max_ctx_);
+
+        if (temp > 0.0f) {
+            auto dist = build_row_dist(0u, temp, top_k, top_p, first_tok);
+            first_tok = sample_dist(dist, rng);
+        }
+        auto t1 = std::chrono::steady_clock::now();
+        if (prefill_ms_out) *prefill_ms_out = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        return first_tok;
+    }
+
+    // Gemma-4 Multimodal Prefill: Post-Scale Vision Scatter + Bidirectional Vision Attention (SWA & FA)!
+    // Always bypasses text-only prefix KV cache and marks slot_has_mm_[slot] = true; decode loop stays 100% untouched.
+    int32_t prefill_slot_multimodal(
+        int slot, const MMPrefillInput& mm, bool want_dflash,
+        float temp, int32_t top_k, float top_p, uint64_t& rng,
+        double* prefill_ms_out = nullptr
+    ) {
+        auto t0 = std::chrono::steady_clock::now();
+        flush_all_pending();
+        uint32_t plen = (uint32_t)mm.input_ids.size();
+        if (plen == 0u || plen > max_ctx_) return -1;
+        if (!mm.mm_positions.empty()) {
+            if (mm.hidden_size != Gemma4Config::H ||
+                mm.mm_embeds_bf16.size() < mm.mm_positions.size() * (size_t)Gemma4Config::H) {
+                std::fprintf(stderr, "[gemma4] Invalid MM embeds: H=%u pos=%zu bf16=%zu\n",
+                             mm.hidden_size, mm.mm_positions.size(), mm.mm_embeds_bf16.size());
+                return -1;
+            }
+        }
+
+        reset_slot(slot);
+        if (!ensure_fa_pages(slot, plen)) {
+            std::fprintf(stderr, "[gemma4] FA page pool exhausted on multimodal prefill (slot=%d plen=%u)\n", slot, plen);
+            return -1;
+        }
+        ensure_mm_buffers();
+        slot_has_mm_[slot] = true;
+        pending_snap_slot_[slot] = false;
+
+        // Sanitize & sort bidirectional vision spans [s, e)
+        std::vector<std::pair<uint32_t, uint32_t>> spans;
+        spans.reserve(mm.bidir_spans.size());
+        for (const auto& sp : mm.bidir_spans) {
+            if (sp.first < 0 || sp.second <= sp.first) continue;
+            uint32_t s = (uint32_t)sp.first;
+            uint32_t e = std::min<uint32_t>((uint32_t)sp.second, plen);
+            if (s < e) spans.push_back({s, e});
+        }
+        std::sort(spans.begin(), spans.end());
+
+        if (dflash_enabled_) flush_all_pending();
+        bool do_df = want_dflash && dflash_enabled_;
+        int32_t first_tok = 0;
+        uint32_t pos = 0u;
+        uint32_t rem = plen;
+        uint32_t df_win_start = (plen > DF_PF_WIN) ? (plen - DF_PF_WIN) : 0u;
+        slot_df_start_[slot] = df_win_start;
+
+        while (rem > 0u) {
+            uint32_t chunk = std::min(rem, PREFILL_CHUNK);
+            // Never split a bidirectional vision span [s, e) across prefill chunks!
+            for (const auto& sp : spans) {
+                if (sp.first < pos + chunk && pos + chunk < sp.second) {
+                    if (sp.first > pos) chunk = sp.first - pos;
+                    break;
+                }
+            }
+            uint32_t c_end = pos + chunk;
+            bool is_last = (rem == chunk);
+
+            // Populate multimodal scatter positions/embeddings for this chunk
+            uint32_t n_mm_chunk = 0u;
+            uint32_t* pos_dst = static_cast<uint32_t*>(s_mm_pos_.cpu_ptr);
+            uint16_t* emb_dst = static_cast<uint16_t*>(s_mm_emb_.cpu_ptr);
+            for (size_t i = 0; i < mm.mm_positions.size(); ++i) {
+                int32_t gp = mm.mm_positions[i];
+                if (gp >= (int32_t)pos && gp < (int32_t)c_end && n_mm_chunk < MAX_B) {
+                    pos_dst[n_mm_chunk] = (uint32_t)(gp - (int32_t)pos);
+                    std::memcpy(emb_dst + (size_t)n_mm_chunk * Gemma4Config::H,
+                                mm.mm_embeds_bf16.data() + i * (size_t)Gemma4Config::H,
+                                (size_t)Gemma4Config::H * sizeof(uint16_t));
+                    ++n_mm_chunk;
+                }
+            }
+
+            // Populate per-token bidirectional span bounds [s, e) if any vision span overlaps this chunk
+            bool chunk_has_bidir = false;
+            for (const auto& sp : spans) {
+                if (sp.first < c_end && sp.second > pos) { chunk_has_bidir = true; break; }
+            }
+            if (chunk_has_bidir) {
+                uint32_t* bd = static_cast<uint32_t*>(s_bidir_bounds_.cpu_ptr);
+                std::memset(bd, 0, (size_t)chunk * 2u * sizeof(uint32_t));
+                for (const auto& sp : spans) {
+                    if (sp.second <= pos || sp.first >= c_end) continue;
+                    uint32_t lo = std::max(pos, sp.first);
+                    uint32_t hi = std::min(c_end, sp.second);
+                    uint32_t bd_hi = std::min(sp.second, c_end);
+                    for (uint32_t p = lo; p < hi; ++p) {
+                        bd[2u * (p - pos) + 0u] = sp.first;
+                        bd[2u * (p - pos) + 1u] = bd_hi;
+                    }
+                }
+            }
+
+            uint32_t ing_start = std::max(pos, df_win_start);
+            bool need_df_chunk = do_df && (c_end > ing_start);
+            uint32_t pf_tk = (is_last && temp > 0.0f && top_k >= 1 && (uint32_t)top_k <= gpu_topk_max_k_) ? (uint32_t)top_k : 0u;
+
+            first_tok = forward_single_slot(slot, mm.input_ids.data() + pos, chunk, pos,
+                                            is_last, false, need_df_chunk, pf_tk,
+                                            n_mm_chunk, mm.embeds_post_scale, chunk_has_bidir);
+            slot_max_written_[slot] = std::max(slot_max_written_[slot], c_end);
+            if (need_df_chunk) {
+                uint32_t row_off = ing_start - pos;
+                uint32_t ing_cnt = c_end - ing_start;
+                if (is_last && ing_cnt <= DF_PF_WIN) {
+                    pending_df_row_off_[slot] = row_off;
+                    pending_df_pos_[slot] = ing_start;
+                    pending_df_cnt_[slot] = ing_cnt;
+                    slot_df_len_[slot] = c_end;
+                } else {
+                    mm_cmd_begin(ctx_);
+                    mm_enc_begin(ctx_);
+                    encode_dflash_ingest(slot, row_off, ing_cnt, ing_start);
+                    mm_enc_end(ctx_);
+                    mm_cmd_submit_and_wait(ctx_, nullptr);
+                    slot_df_len_[slot] = c_end;
+                }
+            }
+            pos += chunk;
+            rem -= chunk;
+        }
+
+        slot_seq_len_[slot] = plen;
+        slot_max_written_[slot] = std::max(slot_max_written_[slot], plen);
+        slot_tokens_[slot] = mm.input_ids;
+        pending_snap_slot_[slot] = false;
 
         if (temp > 0.0f) {
             auto dist = build_row_dist(0u, temp, top_k, top_p, first_tok);
@@ -679,6 +927,11 @@ public:
             reset_slot(slot);
             const auto& pr = *prompts[i];
             uint32_t plen = (uint32_t)pr.size();
+            if (!ensure_fa_pages(slot, plen)) {
+                std::fprintf(stderr, "[gemma4] FA page pool exhausted in prefill_batch_cold (slot=%d plen=%u)\n", slot, plen);
+                for (uint32_t j = 0; j < n_req; ++j) out_first_toks[j] = -1;
+                return;
+            }
             off[i] = B_tot;
             cnt[i] = plen;
             std::memcpy(tok_p + B_tot, pr.data(), plen * sizeof(int32_t));
@@ -732,7 +985,7 @@ public:
             slot_seq_len_[slot] = plen;
             slot_max_written_[slot] = plen;
             slot_tokens_[slot] = pr;
-            pending_snap_slot_[slot] = (plen >= 128u);
+            pending_snap_slot_[slot] = (plen >= 128u && plen <= pfx_max_ctx_);
             if (do_df) {
                 pending_df_row_off_[slot] = off[i];
                 pending_df_pos_[slot] = 0u;
@@ -756,6 +1009,11 @@ public:
         uint32_t* ps = static_cast<uint32_t*>(s_pos_ids_.cpu_ptr);
         int32_t* tk = static_cast<int32_t*>(s_tok_ids_.cpu_ptr);
         for (uint32_t i = 0; i < B; ++i) {
+            if (!ensure_fa_pages(slots[i], slot_seq_len_[slots[i]] + 1u)) {
+                std::fprintf(stderr, "[gemma4] FA page pool exhausted in forward_batch_decode (slot=%d)\n", slots[i]);
+                for (uint32_t j = 0; j < B; ++j) next_toks_out[j] = -1;
+                return;
+            }
             sl[i] = slots[i];
             ps[i] = slot_seq_len_[slots[i]];
             tk[i] = toks[i];
@@ -832,9 +1090,12 @@ public:
         // Escalating lossless 6-gram: first hit K<=15 (B=16: 58.7ms), streak 1 K<=31 (B=32: 64.2ms),
         // streak 2+ K<=63 (B=64: 86.9ms single-tile BM=64 on M5 Ultra -> >450 tok/s bit-exact!).
         uint32_t cap_k = (ngram_streak_[slot] >= 2u && is_ultra_) ? 63u : (ngram_streak_[slot] >= 1u ? 31u : 15u);
-        uint32_t max_k = std::min<uint32_t>(cap_k, max_emit - 1u);
+        uint32_t ctx_room = (max_ctx_ > start + 1u) ? (max_ctx_ - start - 1u) : 0u;
+        uint32_t max_k = std::min<uint32_t>({cap_k, max_emit - 1u, ctx_room});
+        if (max_k < 8u) return false;
         uint32_t K_ng = (uint32_t)std::min<size_t>(L - match_end, max_k);
         uint32_t B = 1u + K_ng;
+        if (!ensure_fa_pages(slot, start + B)) return false;
         int32_t chain_toks[MAX_VERIFY_B];
         chain_toks[0] = anchor_tok;
         for (uint32_t i = 0; i < K_ng; ++i) chain_toks[1u + i] = hist[match_end + i];
@@ -1095,6 +1356,12 @@ public:
                 }
             }
         }
+
+        uint32_t room = (max_ctx_ > start + 1u) ? (max_ctx_ - start - 1u) : 0u;
+        if (eff_K > room) { eff_K = room; n_br = 1u; }
+        while (eff_K > 0u && !ensure_fa_pages(slot, start + eff_K + 1u)) { --eff_K; n_br = 1u; }
+        if (n_br > 1u && !ensure_fa_pages(slot, start + BS)) n_br = 1u;
+        if (!ensure_fa_pages(slot, start + 1u)) return -1;
 
         uint32_t eff_B = eff_K + 1u;
         auto tv0 = std::chrono::steady_clock::now();
@@ -1495,7 +1762,12 @@ public:
         // Move 37 R8: c2..c4 -> B=64 Bayes-Optimal Straggler Tree Expansion (100% lossless T=0 & T>0!)
         bool all_tree_room = (B_streams >= 2u && B_streams <= 4u && is_ultra_ && c4_tree_enabled_ && max_tree_br_ >= 2u && dflash_tau_ <= 0.0f);
         if (all_tree_room) {
-            for (uint32_t s = 0; s < B_streams; ++s) if (starts[s] + BS > max_ctx_) { all_tree_room = false; break; }
+            for (uint32_t s = 0; s < B_streams; ++s) {
+                if (starts[s] + BS > max_ctx_ || !ensure_fa_pages(slots[s], starts[s] + BS)) {
+                    all_tree_room = false;
+                    break;
+                }
+            }
         }
         if (all_tree_room) {
             struct BatchAlt { double ev; uint32_t s; uint32_t sk; int32_t tok; };
@@ -1818,6 +2090,14 @@ public:
         uint32_t packed_lens = 0u;
         bool is_ragged = false;
         for (uint32_t s = 0; s < B_streams; ++s) {
+            uint32_t room = (max_ctx_ > starts[s] + 1u) ? (max_ctx_ - starts[s] - 1u) : 0u;
+            ks[s] = std::min(ks[s], room);
+            while (ks[s] > 0u && !ensure_fa_pages(slots[s], starts[s] + ks[s] + 1u)) --ks[s];
+            if (!ensure_fa_pages(slots[s], starts[s] + 1u)) {
+                std::fprintf(stderr, "[gemma4] FA page pool exhausted in dflash2_batch_step_k7 (slot=%d)\n", slots[s]);
+                for (uint32_t j = 0; j < B_streams; ++j) emitted_counts[j] = 0;
+                return;
+            }
             bs_arr[s] = ks[s] + 1u;
             off_arr[s] = eff_B_tot;
             eff_B_tot += bs_arr[s];
@@ -2003,7 +2283,10 @@ public:
         }
 
         // B=32 verify (4 slots x 8)
-        for (int s = 0; s < 4; ++s) { slot_seq_len_[s] = 2048; slot_df_len_[s] = 2048; slot_df_start_[s] = 2048u - DF_PF_WIN; }
+        for (int s = 0; s < 4; ++s) {
+            ensure_fa_pages(s, 2048u + 64u);
+            slot_seq_len_[s] = 2048; slot_df_len_[s] = 2048; slot_df_start_[s] = 2048u - DF_PF_WIN;
+        }
         int32_t sl4[4] = {0, 1, 2, 3}, anc4[4] = {100, 100, 100, 100};
         float tmp4[4] = {0, 0, 0, 0}, tp4[4] = {1, 1, 1, 1};
         int32_t tk4[4] = {0, 0, 0, 0};
@@ -2173,6 +2456,7 @@ private:
         PsoSpec specs[] = {
             {"first_touch_stripe", &p_first_touch_},
             {"embed_gather_mlx8", &p_embed_mlx8_},
+            {"mm_scatter_embeds_bf16", &p_mm_scatter_bf16_},
             {"rms_norm_bf16", &p_rms_norm_},
             {"rms_norm_bf16_hsum", &p_rms_norm_hsum_},
             {"g4_post_add_prenorm", &p_post_add_prenorm_},
@@ -2263,6 +2547,8 @@ private:
             {"g4_fa_prefill_nax_512_bq32_bk128_8sg", &p_fa_prefill_bk128_},
             {"g4_swa_prefill_nax_256_sk", &p_swa_prefill_sk_},
             {"g4_fa_prefill_nax_512_sk", &p_fa_prefill_sk_},
+            {"g4_swa_prefill_nax_256_bidir", &p_swa_prefill_bidir_},
+            {"g4_fa_prefill_nax_512_bidir", &p_fa_prefill_bidir_},
             {"g4_prefill_sk_reduce", &p_prefill_sk_red_},
             {"quantize_bf16_to_int8_g64", &p_quant_i8_},
             {"geglu_pair_quant_int8_g64", &p_geglu_quant_i8_},
@@ -2311,7 +2597,6 @@ private:
         constexpr uint32_t V = Gemma4Config::VOCAB_SIZE;
 
         swa_kv_stride_ = Gemma4Config::SWA_KV_HEADS * Gemma4Config::SWA_RING * Gemma4Config::SWA_HEAD_DIM;
-        fa_kv_stride_  = Gemma4Config::FA_KV_HEADS * max_ctx_ * Gemma4Config::FA_HEAD_DIM;
         df_kv_stride_  = DF_RING * Gemma4Config::DF_KV_HEADS * Gemma4Config::DF_HEAD_DIM;
 
         for (uint32_t i = 0; i < Gemma4Config::NUM_SWA_LAYERS; ++i) {
@@ -2319,8 +2604,21 @@ private:
             swa_v_ring_[i] = s_arena_->alloc((size_t)num_slots_ * swa_kv_stride_ * 2);
         }
         for (uint32_t i = 0; i < Gemma4Config::NUM_FA_LAYERS; ++i) {
-            fa_k_cache_[i] = s_arena_->alloc((size_t)num_slots_ * fa_kv_stride_ * 2);
-            fa_v_cache_[i] = s_arena_->alloc((size_t)num_slots_ * fa_kv_stride_ * 2);
+            fa_k_cache_[i] = s_arena_->alloc((size_t)fa_pool_pages_ * FA_PAGE_ELEMS * 2);
+            fa_v_cache_[i] = s_arena_->alloc((size_t)fa_pool_pages_ * FA_PAGE_ELEMS * 2);
+        }
+        s_fa_page_table_ = s_arena_->alloc((size_t)MAX_SLOTS * max_pages_per_slot_ * sizeof(uint32_t));
+        {
+            uint32_t* pt = static_cast<uint32_t*>(s_fa_page_table_.cpu_ptr);
+            std::fill(pt, pt + (size_t)MAX_SLOTS * max_pages_per_slot_, INVALID_FA_PAGE);
+            while (!free_fa_pages_.empty()) free_fa_pages_.pop();
+            for (uint32_t pg = 0; pg < fa_pool_pages_; ++pg) free_fa_pages_.push(pg);
+            for (uint32_t s = 0; s < MAX_SLOTS; ++s) {
+                slot_fa_pages_[s].clear();
+                slot_busy_[s] = false;
+                slot_last_use_[s] = 0;
+                slot_has_mm_[s] = false;
+            }
         }
 
         // Dual scratch: 48/68 MiB for PREFILL_CHUNK=2560 INT8 NAX + Split-KV FA + GPU Top-K, or 231 MiB legacy BF16 dequant
@@ -2418,6 +2716,32 @@ private:
         mm_argtable_set_addr(at_, 5, mm_push_constants(ctx_, &p, sizeof(p)));
         mm_enc_set_argtable(ctx_, at_);
         mm_enc_dispatch_tg(ctx_, B, 1, 1, 256, 1, 1);
+    }
+
+    void ensure_mm_buffers() {
+        if (mm_arena_) return;
+        size_t mm_bytes =
+            (size_t)MAX_B * sizeof(uint32_t) +
+            (size_t)MAX_B * Gemma4Config::H * 2 +
+            (size_t)MAX_B * 2u * sizeof(uint32_t) +
+            (16ull << 20);
+        mm_arena_ = std::make_unique<MetalArena>(ctx_, MetalArena::SLAB_SIZE, mm_bytes, false, false);
+        s_mm_pos_       = mm_arena_->alloc((size_t)MAX_B * sizeof(uint32_t));
+        s_mm_emb_       = mm_arena_->alloc((size_t)MAX_B * Gemma4Config::H * 2);
+        s_bidir_bounds_ = mm_arena_->alloc((size_t)MAX_B * 2u * sizeof(uint32_t));
+        mm_residency_commit(ctx_);
+    }
+
+    void enc_mm_scatter_bf16(uint32_t n_mm, float scale) {
+        if (n_mm == 0u) return;
+        MmScatterParams p{n_mm, Gemma4Config::H, scale};
+        mm_enc_set_pipeline(ctx_, p_mm_scatter_bf16_);
+        mm_argtable_set_addr(at_, 0, s_mm_pos_.gpu_addr);
+        mm_argtable_set_addr(at_, 1, s_mm_emb_.gpu_addr);
+        mm_argtable_set_addr(at_, 2, s_hidden_.gpu_addr);
+        mm_argtable_set_addr(at_, 3, mm_push_constants(ctx_, &p, sizeof(p)));
+        mm_enc_set_argtable(ctx_, at_);
+        mm_enc_dispatch_tg(ctx_, n_mm, 1, 1, 256, 1, 1);
     }
 
     void enc_rms_norm(uint64_t x, uint64_t w, uint64_t y, uint32_t B, uint32_t D) {
@@ -2998,12 +3322,12 @@ private:
     void encode_one_layer(int l, uint32_t B, uint32_t toks_per_slot, int slot,
                           uint32_t start_pos, bool verify_mode, bool tree_mode = false,
                           uint32_t ragged_pack = 0u, uint32_t ragged_streams = 0u,
-                          uint32_t tree_n_prim = 1u) {
+                          uint32_t tree_n_prim = 1u, bool bidir_mode = false) {
         constexpr uint32_t H = Gemma4Config::H;
         constexpr uint32_t I = Gemma4Config::INTER;
         const auto& L = weights_.layers[l];
         bool single_slot = (!tree_mode) && (ragged_pack == 0u) && (toks_per_slot == B);
-        bool use_prefill_nax = single_slot && (B >= 16u);
+        bool use_prefill_nax = bidir_mode || (single_slot && (B >= 16u));
 
         const bool use_int8_pf = (!verify_mode && prefill_mode_ >= 2 && B >= 33u);
         // 1. Input RMSNorm (+ hsum for GEMV)
@@ -3086,7 +3410,18 @@ private:
                 B, start_pos, (uint32_t)slot, Gemma4Config::SWA_Q_HEADS, Gemma4Config::SWA_KV_HEADS,
                 Gemma4Config::SWA_WINDOW, Gemma4Config::SWA_RING, swa_kv_stride_
             };
-            if (use_prefill_nax) {
+            if (bidir_mode) {
+                mm_enc_set_pipeline(ctx_, p_swa_prefill_bidir_);
+                mm_argtable_set_addr(at_, 0, s_q_rot_.gpu_addr);
+                mm_argtable_set_addr(at_, 1, swa_k_ring_[si].gpu_addr);
+                mm_argtable_set_addr(at_, 2, swa_v_ring_[si].gpu_addr);
+                mm_argtable_set_addr(at_, 3, s_attn_out_.gpu_addr);
+                mm_argtable_set_addr(at_, 4, s_bidir_bounds_.gpu_addr);
+                mm_argtable_set_addr(at_, 5, mm_push_constants(ctx_, &ap, sizeof(ap)));
+                mm_enc_set_argtable(ctx_, at_);
+                mm_enc_dispatch_tg(ctx_, Gemma4Config::SWA_Q_HEADS, (B + 31u) >> 5, 1, 128, 1, 1);
+                if (!use_int8_pf && B >= 192u) enc_dequant_mlx8(L.o_proj, s_w_deq_.gpu_addr);
+            } else if (use_prefill_nax) {
                 if (use_split_kv_pf_ && B <= 64u && (start_pos + B) >= 512u) {
                     uint32_t sk_kv = 4u;
                     G4SwaSkParams skp{B, start_pos, (uint32_t)slot, Gemma4Config::SWA_Q_HEADS, Gemma4Config::SWA_KV_HEADS,
@@ -3169,11 +3504,11 @@ private:
             }
         } else {
             uint32_t fi = L.attn_idx;
-            bool fa_sk = use_prefill_nax && use_split_kv_pf_ && B <= 64u && (start_pos + B) >= 1024u;
-            bool fa_bk128 = use_prefill_nax && !fa_sk && (B >= 128u) && use_bk128_pf_;
+            bool fa_sk = !bidir_mode && use_prefill_nax && use_split_kv_pf_ && B <= 64u && (start_pos + B) >= 1024u;
+            bool fa_bk128 = !bidir_mode && use_prefill_nax && !fa_sk && (B >= 128u) && use_bk128_pf_;
             G4FaPrepParams pp{
                 B, Gemma4Config::FA_Q_HEADS, Gemma4Config::FA_KV_HEADS, Gemma4Config::FA_QK_DIM,
-                max_ctx_, tree_mode ? tree_n_prim : (use_prefill_nax ? 1u : 0u), fa_kv_stride_,
+                max_pages_per_slot_, tree_mode ? tree_n_prim : (use_prefill_nax ? 1u : 0u), 0u,
                 Gemma4Config::FA_ROPE_THETA, Gemma4Config::RMS_EPS
             };
             if (tree_mode) {
@@ -3188,13 +3523,14 @@ private:
                 mm_argtable_set_addr(at_, 7, fa_v_cache_[fi].gpu_addr);
                 mm_argtable_set_addr(at_, 8, s_fa_tree_k_[fi].gpu_addr);
                 mm_argtable_set_addr(at_, 9, s_fa_tree_v_[fi].gpu_addr);
-                mm_argtable_set_addr(at_, 10, mm_push_constants(ctx_, &pp, sizeof(pp)));
+                mm_argtable_set_addr(at_, 10, s_fa_page_table_.gpu_addr);
+                mm_argtable_set_addr(at_, 11, mm_push_constants(ctx_, &pp, sizeof(pp)));
                 mm_enc_set_argtable(ctx_, at_);
                 mm_enc_dispatch_tg(ctx_, Gemma4Config::FA_Q_HEADS + Gemma4Config::FA_KV_HEADS, B, 1, 256, 1, 1);
                 mm_enc_barrier(ctx_);
 
                 G4FaAttnParams tp{B, start_pos, tree_n_prim, Gemma4Config::FA_Q_HEADS, Gemma4Config::FA_KV_HEADS,
-                                  max_ctx_, fa_kv_stride_};
+                                  max_pages_per_slot_, 0u};
                 mm_enc_set_pipeline(ctx_, p_fa_ver_nax_tree_);
                 mm_argtable_set_addr(at_, 0, s_q_rot_.gpu_addr);
                 mm_argtable_set_addr(at_, 1, fa_k_cache_[fi].gpu_addr);
@@ -3205,6 +3541,7 @@ private:
                 mm_argtable_set_addr(at_, 6, mm_push_constants(ctx_, &tp, sizeof(tp)));
                 mm_argtable_set_addr(at_, 7, s_slot_ids_.gpu_addr);
                 mm_argtable_set_addr(at_, 8, s_pos_ids_.gpu_addr);
+                mm_argtable_set_addr(at_, 9, s_fa_page_table_.gpu_addr);
                 mm_enc_set_argtable(ctx_, at_);
                 mm_enc_dispatch_tg(ctx_, Gemma4Config::FA_Q_HEADS, B >> 3, 1, 128, 1, 1);
                 mm_enc_barrier(ctx_);
@@ -3218,27 +3555,41 @@ private:
             mm_argtable_set_addr(at_, 5, s_q_rot_.gpu_addr);
             mm_argtable_set_addr(at_, 6, fa_k_cache_[fi].gpu_addr);
             mm_argtable_set_addr(at_, 7, fa_v_cache_[fi].gpu_addr);
-            mm_argtable_set_addr(at_, 8, mm_push_constants(ctx_, &pp, sizeof(pp)));
+            mm_argtable_set_addr(at_, 8, s_fa_page_table_.gpu_addr);
+            mm_argtable_set_addr(at_, 9, mm_push_constants(ctx_, &pp, sizeof(pp)));
             mm_enc_set_argtable(ctx_, at_);
             mm_enc_dispatch_tg(ctx_, Gemma4Config::FA_Q_HEADS + Gemma4Config::FA_KV_HEADS, B, 1, 256, 1, 1);
             mm_enc_barrier(ctx_);
 
             G4FaAttnParams ap{
                 B, start_pos, (uint32_t)slot, Gemma4Config::FA_Q_HEADS, Gemma4Config::FA_KV_HEADS,
-                max_ctx_, fa_kv_stride_
+                max_pages_per_slot_, 0u
             };
-            if (use_prefill_nax) {
+            if (bidir_mode) {
+                mm_enc_set_pipeline(ctx_, p_fa_prefill_bidir_);
+                mm_argtable_set_addr(at_, 0, s_q_rot_.gpu_addr);
+                mm_argtable_set_addr(at_, 1, fa_k_cache_[fi].gpu_addr);
+                mm_argtable_set_addr(at_, 2, fa_v_cache_[fi].gpu_addr);
+                mm_argtable_set_addr(at_, 3, s_attn_out_.gpu_addr);
+                mm_argtable_set_addr(at_, 4, s_fa_page_table_.gpu_addr);
+                mm_argtable_set_addr(at_, 5, s_bidir_bounds_.gpu_addr);
+                mm_argtable_set_addr(at_, 6, mm_push_constants(ctx_, &ap, sizeof(ap)));
+                mm_enc_set_argtable(ctx_, at_);
+                mm_enc_dispatch_tg(ctx_, (B + 31u) >> 5, Gemma4Config::FA_Q_HEADS, 1, 256, 1, 1);
+                if (!use_int8_pf && B >= 192u) enc_dequant_mlx8(L.o_proj, s_w_deq_.gpu_addr);
+            } else if (use_prefill_nax) {
                 if (use_split_kv_pf_ && B <= 64u && (start_pos + B) >= 1024u) {
                     uint32_t sk_kv = ((start_pos + B) >= 4096u) ? 8u : 4u;
                     G4FaSkParams skp{B, start_pos, (uint32_t)slot, Gemma4Config::FA_Q_HEADS, Gemma4Config::FA_KV_HEADS,
-                                     max_ctx_, fa_kv_stride_, sk_kv};
+                                     max_pages_per_slot_, sk_kv, 0u};
                     mm_enc_set_pipeline(ctx_, p_fa_prefill_sk_);
                     mm_argtable_set_addr(at_, 0, s_q_rot_.gpu_addr);
                     mm_argtable_set_addr(at_, 1, fa_k_cache_[fi].gpu_addr);
                     mm_argtable_set_addr(at_, 2, fa_v_cache_[fi].gpu_addr);
                     mm_argtable_set_addr(at_, 3, s_w_deq_.gpu_addr);
                     mm_argtable_set_addr(at_, 4, s_w_deq2_.gpu_addr);
-                    mm_argtable_set_addr(at_, 5, mm_push_constants(ctx_, &skp, sizeof(skp)));
+                    mm_argtable_set_addr(at_, 5, s_fa_page_table_.gpu_addr);
+                    mm_argtable_set_addr(at_, 6, mm_push_constants(ctx_, &skp, sizeof(skp)));
                     mm_enc_set_argtable(ctx_, at_);
                     mm_enc_dispatch_tg(ctx_, Gemma4Config::FA_Q_HEADS, (B + 31u) >> 5, sk_kv, 256, 1, 1);
                     mm_enc_barrier(ctx_);
@@ -3256,7 +3607,8 @@ private:
                     mm_argtable_set_addr(at_, 1, fa_k_cache_[fi].gpu_addr);
                     mm_argtable_set_addr(at_, 2, fa_v_cache_[fi].gpu_addr);
                     mm_argtable_set_addr(at_, 3, s_attn_out_.gpu_addr);
-                    mm_argtable_set_addr(at_, 4, mm_push_constants(ctx_, &ap, sizeof(ap)));
+                    mm_argtable_set_addr(at_, 4, s_fa_page_table_.gpu_addr);
+                    mm_argtable_set_addr(at_, 5, mm_push_constants(ctx_, &ap, sizeof(ap)));
                     mm_enc_set_argtable(ctx_, at_);
                     mm_enc_dispatch_tg(ctx_, (B + 31u) >> 5, Gemma4Config::FA_Q_HEADS, 1, 256, 1, 1);
                     if (!use_int8_pf && B >= 192u) enc_dequant_mlx8(L.o_proj, s_w_deq_.gpu_addr);
@@ -3266,7 +3618,8 @@ private:
                     mm_argtable_set_addr(at_, 1, fa_k_cache_[fi].gpu_addr);
                     mm_argtable_set_addr(at_, 2, fa_v_cache_[fi].gpu_addr);
                     mm_argtable_set_addr(at_, 3, s_attn_out_.gpu_addr);
-                    mm_argtable_set_addr(at_, 4, mm_push_constants(ctx_, &ap, sizeof(ap)));
+                    mm_argtable_set_addr(at_, 4, s_fa_page_table_.gpu_addr);
+                    mm_argtable_set_addr(at_, 5, mm_push_constants(ctx_, &ap, sizeof(ap)));
                     mm_enc_set_argtable(ctx_, at_);
                     mm_enc_dispatch_tg(ctx_, (B + 63u) >> 6, Gemma4Config::FA_Q_HEADS, 1, 256, 1, 1);
                     if (!use_int8_pf && B >= 192u) enc_dequant_mlx8(L.o_proj, s_w_deq_.gpu_addr);
@@ -3276,13 +3629,14 @@ private:
                     mm_argtable_set_addr(at_, 1, fa_k_cache_[fi].gpu_addr);
                     mm_argtable_set_addr(at_, 2, fa_v_cache_[fi].gpu_addr);
                     mm_argtable_set_addr(at_, 3, s_attn_out_.gpu_addr);
-                    mm_argtable_set_addr(at_, 4, mm_push_constants(ctx_, &ap, sizeof(ap)));
+                    mm_argtable_set_addr(at_, 4, s_fa_page_table_.gpu_addr);
+                    mm_argtable_set_addr(at_, 5, mm_push_constants(ctx_, &ap, sizeof(ap)));
                     mm_enc_set_argtable(ctx_, at_);
                     mm_enc_dispatch_tg(ctx_, Gemma4Config::FA_Q_HEADS, (B + 31u) >> 5, 1, 128, 1, 1);
                 }
             } else if (ragged_pack != 0u || (!single_slot && toks_per_slot >= 4u) || (single_slot && B >= 4u && B <= 32u && start_pos >= 512u)) {
                 G4FaAttnParams vp{B, ragged_pack ? 0u : toks_per_slot, ragged_pack, Gemma4Config::FA_Q_HEADS, Gemma4Config::FA_KV_HEADS,
-                                  max_ctx_, fa_kv_stride_};
+                                  max_pages_per_slot_, 0u};
                 mm_enc_set_pipeline(ctx_, p_fa_ver_nax_);
                 mm_argtable_set_addr(at_, 0, s_q_rot_.gpu_addr);
                 mm_argtable_set_addr(at_, 1, fa_k_cache_[fi].gpu_addr);
@@ -3290,7 +3644,8 @@ private:
                 mm_argtable_set_addr(at_, 3, s_slot_ids_.gpu_addr);
                 mm_argtable_set_addr(at_, 4, s_pos_ids_.gpu_addr);
                 mm_argtable_set_addr(at_, 5, s_attn_out_.gpu_addr);
-                mm_argtable_set_addr(at_, 6, mm_push_constants(ctx_, &vp, sizeof(vp)));
+                mm_argtable_set_addr(at_, 6, s_fa_page_table_.gpu_addr);
+                mm_argtable_set_addr(at_, 7, mm_push_constants(ctx_, &vp, sizeof(vp)));
                 mm_enc_set_argtable(ctx_, at_);
                 mm_enc_dispatch_tg(ctx_, Gemma4Config::FA_Q_HEADS, ragged_pack ? ragged_streams : (B / toks_per_slot), 1, 128, 1, 1);
             } else {
@@ -3301,7 +3656,8 @@ private:
                 mm_argtable_set_addr(at_, 3, s_slot_ids_.gpu_addr);
                 mm_argtable_set_addr(at_, 4, s_pos_ids_.gpu_addr);
                 mm_argtable_set_addr(at_, 5, s_attn_out_.gpu_addr);
-                mm_argtable_set_addr(at_, 6, mm_push_constants(ctx_, &ap, sizeof(ap)));
+                mm_argtable_set_addr(at_, 6, s_fa_page_table_.gpu_addr);
+                mm_argtable_set_addr(at_, 7, mm_push_constants(ctx_, &ap, sizeof(ap)));
                 mm_enc_set_argtable(ctx_, at_);
                 mm_enc_dispatch_tg(ctx_, Gemma4Config::FA_Q_HEADS, B, 1, 256, 1, 1);
             }
@@ -3484,7 +3840,12 @@ private:
     }
 
     int32_t forward_single_slot(int slot, const int32_t* toks, uint32_t B, uint32_t start_pos,
-                                bool compute_logits, bool all_logits, bool capture_dflash, uint32_t gpu_topk_k = 0u) {
+                                bool compute_logits, bool all_logits, bool capture_dflash, uint32_t gpu_topk_k = 0u,
+                                uint32_t n_mm = 0u, bool mm_embeds_post_scale = true, bool bidir_mode = false) {
+        if (!ensure_fa_pages(slot, start_pos + B)) {
+            std::fprintf(stderr, "[gemma4] FA page pool exhausted in forward_single_slot (slot=%d end=%u)\n", slot, start_pos + B);
+            return -1;
+        }
         std::memcpy(s_tok_ids_.cpu_ptr, toks, B * sizeof(int32_t));
         int32_t* sl = static_cast<int32_t*>(s_slot_ids_.cpu_ptr);
         uint32_t* ps = static_cast<uint32_t*>(s_pos_ids_.cpu_ptr);
@@ -3492,12 +3853,17 @@ private:
 
         mm_cmd_begin(ctx_);
         mm_enc_begin(ctx_);
+        // CRITICAL 1 (Gemma 4 Post-Scale Scatter): Scale text embeddings by sqrt(5376) FIRST, THEN scatter vision embeddings!
         enc_embed_mlx8(s_tok_ids_.gpu_addr, s_hidden_.gpu_addr, B, Gemma4Config::EMBED_SCALE);
+        if (n_mm > 0u) {
+            mm_enc_barrier(ctx_);
+            enc_mm_scatter_bf16(n_mm, mm_embeds_post_scale ? 1.0f : Gemma4Config::EMBED_SCALE);
+        }
         if (prefill_mode_ < 2 && B >= 192u) enc_dequant_mlx8(weights_.layers[0].qkv_proj, s_w_deq_.gpu_addr);
         mm_enc_barrier(ctx_);
 
         for (int l = 0; l < (int)Gemma4Config::NUM_LAYERS; ++l) {
-            encode_one_layer(l, B, B, slot, start_pos, all_logits);
+            encode_one_layer(l, B, B, slot, start_pos, all_logits, false, 0u, 0u, 1u, bidir_mode);
             if (capture_dflash) maybe_capture_tap(l, B);
         }
 
@@ -3522,6 +3888,7 @@ private:
 
     void forward_single_slot_tree(int slot, const int32_t* toks, uint32_t n_br, uint32_t start_pos, uint32_t gpu_topk_k = 0u) {
         constexpr uint32_t BS = Gemma4Config::DF_BLOCK;
+        if (!ensure_fa_pages(slot, start_pos + BS)) return;
         uint32_t B_tot = n_br * BS;
         std::memcpy(s_tok_ids_.cpu_ptr, toks, B_tot * sizeof(int32_t));
         int32_t* sl = static_cast<int32_t*>(s_slot_ids_.cpu_ptr);
@@ -3596,17 +3963,28 @@ private:
                     }
                 }
             }
-            size_t fa_bytes = (size_t)n_commit * FA_HD * 2;
-            for (uint32_t fi = 0; fi < Gemma4Config::NUM_FA_LAYERS; ++fi) {
-                size_t slot_off_b = (size_t)slot * fa_kv_stride_ * 2;
-                for (uint32_t h = 0; h < Gemma4Config::FA_KV_HEADS; ++h) {
-                    size_t src_b = (((size_t)ti * Gemma4Config::FA_KV_HEADS + h) * 8u * FA_HD) * 2;
-                    size_t dst_b = slot_off_b + ((size_t)h * max_ctx_ + start) * FA_HD * 2;
-                    mm_enc_copy_buf(ctx_, s_fa_tree_k_[fi].buf, s_fa_tree_k_[fi].offset + src_b,
-                                    fa_k_cache_[fi].buf, fa_k_cache_[fi].offset + dst_b, fa_bytes);
-                    mm_enc_copy_buf(ctx_, s_fa_tree_v_[fi].buf, s_fa_tree_v_[fi].offset + src_b,
-                                    fa_v_cache_[fi].buf, fa_v_cache_[fi].offset + dst_b, fa_bytes);
+            uint32_t fa_rem = n_commit;
+            uint32_t fa_pos = start;
+            uint32_t fa_src_tok = 0u;
+            while (fa_rem > 0u) {
+                uint32_t vpg  = fa_pos >> FA_PAGE_SHIFT;
+                uint32_t off  = fa_pos & FA_PAGE_MASK;
+                uint32_t take = std::min(fa_rem, FA_PAGE_TOKENS - off);
+                uint32_t phys = slot_fa_pages_[slot][vpg];
+                size_t fa_bytes = (size_t)take * FA_HD * 2;
+                for (uint32_t fi = 0; fi < Gemma4Config::NUM_FA_LAYERS; ++fi) {
+                    for (uint32_t h = 0; h < Gemma4Config::FA_KV_HEADS; ++h) {
+                        size_t src_b = (((size_t)ti * Gemma4Config::FA_KV_HEADS + h) * 8u + fa_src_tok) * FA_HD * 2;
+                        size_t dst_b = ((((size_t)phys * Gemma4Config::FA_KV_HEADS + h) * FA_PAGE_TOKENS) + off) * FA_HD * 2;
+                        mm_enc_copy_buf(ctx_, s_fa_tree_k_[fi].buf, s_fa_tree_k_[fi].offset + src_b,
+                                        fa_k_cache_[fi].buf, fa_k_cache_[fi].offset + dst_b, fa_bytes);
+                        mm_enc_copy_buf(ctx_, s_fa_tree_v_[fi].buf, s_fa_tree_v_[fi].offset + src_b,
+                                        fa_v_cache_[fi].buf, fa_v_cache_[fi].offset + dst_b, fa_bytes);
+                    }
                 }
+                fa_pos += take;
+                fa_src_tok += take;
+                fa_rem -= take;
             }
         }
         mm_enc_end(ctx_);
@@ -4092,7 +4470,7 @@ private:
         if (p_arena_) return;
         size_t p_hint =
             (size_t)Gemma4Config::NUM_SWA_LAYERS * 2 * Gemma4Config::SWA_KV_HEADS * PFX_SWA_CAP * Gemma4Config::SWA_HEAD_DIM * 2 +
-            (size_t)Gemma4Config::NUM_FA_LAYERS  * 2 * Gemma4Config::FA_KV_HEADS  * max_ctx_    * Gemma4Config::FA_HEAD_DIM  * 2 +
+            (size_t)Gemma4Config::NUM_FA_LAYERS  * 2 * Gemma4Config::FA_KV_HEADS  * pfx_max_ctx_ * Gemma4Config::FA_HEAD_DIM  * 2 +
             (size_t)Gemma4Config::DF_LAYERS      * 2 * DF_PF_WIN                  * Gemma4Config::DF_KV_HEADS * Gemma4Config::DF_HEAD_DIM * 2 +
             64ull * (1ull << 20);
         p_arena_ = std::make_unique<MetalArena>(ctx_, MetalArena::SLAB_SIZE, p_hint, false, false);
@@ -4101,8 +4479,8 @@ private:
             p_swa_v_[i] = p_arena_->alloc((size_t)Gemma4Config::SWA_KV_HEADS * PFX_SWA_CAP * Gemma4Config::SWA_HEAD_DIM * 2);
         }
         for (uint32_t i = 0; i < Gemma4Config::NUM_FA_LAYERS; ++i) {
-            p_fa_k_[i] = p_arena_->alloc((size_t)Gemma4Config::FA_KV_HEADS * max_ctx_ * Gemma4Config::FA_HEAD_DIM * 2);
-            p_fa_v_[i] = p_arena_->alloc((size_t)Gemma4Config::FA_KV_HEADS * max_ctx_ * Gemma4Config::FA_HEAD_DIM * 2);
+            p_fa_k_[i] = p_arena_->alloc((size_t)Gemma4Config::FA_KV_HEADS * pfx_max_ctx_ * Gemma4Config::FA_HEAD_DIM * 2);
+            p_fa_v_[i] = p_arena_->alloc((size_t)Gemma4Config::FA_KV_HEADS * pfx_max_ctx_ * Gemma4Config::FA_HEAD_DIM * 2);
         }
         if (weights_.dflash.loaded) {
             for (uint32_t l = 0; l < Gemma4Config::DF_LAYERS; ++l) {
@@ -4114,8 +4492,11 @@ private:
     }
 
     void save_prefix_snapshot(int slot) {
+        if (slot_has_mm_[slot]) return;
         uint32_t len = slot_seq_len_[slot];
-        if (len < 128 || len > max_ctx_) return;
+        if (len < 128u || len > pfx_max_ctx_) return;
+        uint32_t need_pg = (len + FA_PAGE_TOKENS - 1u) / FA_PAGE_TOKENS;
+        if (slot_fa_pages_[slot].size() < need_pg) return;
         for (const auto& s : prefix_cache_) if (s.len == len && s.tokens == slot_tokens_[slot]) return;
         ensure_prefix_pool();
         prefix_cache_.clear();
@@ -4132,17 +4513,21 @@ private:
 
         mm_cmd_begin(ctx_);
         mm_enc_begin(ctx_);
-        size_t fa_bytes = (size_t)len * Gemma4Config::FA_HEAD_DIM * 2;
-        size_t fcap_b   = (size_t)max_ctx_ * Gemma4Config::FA_HEAD_DIM * 2;
+        size_t fcap_b = (size_t)pfx_max_ctx_ * Gemma4Config::FA_HEAD_DIM * 2;
         for (uint32_t v = 0; v < Gemma4Config::NUM_FA_LAYERS; ++v) {
-            size_t slot_b = (size_t)slot * fa_kv_stride_ * 2;
-            for (uint32_t h = 0; h < Gemma4Config::FA_KV_HEADS; ++h) {
-                size_t sb = slot_b + (size_t)h * fcap_b;
-                size_t db = (size_t)h * fcap_b;
-                mm_enc_copy_buf(ctx_, fa_k_cache_[v].buf, fa_k_cache_[v].offset + sb,
-                                p_fa_k_[v].buf, p_fa_k_[v].offset + db, fa_bytes);
-                mm_enc_copy_buf(ctx_, fa_v_cache_[v].buf, fa_v_cache_[v].offset + sb,
-                                p_fa_v_[v].buf, p_fa_v_[v].offset + db, fa_bytes);
+            for (uint32_t pg = 0; pg < need_pg; ++pg) {
+                uint32_t phys  = slot_fa_pages_[slot][pg];
+                uint32_t tok0  = pg * FA_PAGE_TOKENS;
+                uint32_t cnt_t = std::min<uint32_t>(FA_PAGE_TOKENS, len - tok0);
+                size_t bytes   = (size_t)cnt_t * Gemma4Config::FA_HEAD_DIM * 2;
+                for (uint32_t h = 0; h < Gemma4Config::FA_KV_HEADS; ++h) {
+                    size_t sb = ((size_t)phys * Gemma4Config::FA_KV_HEADS + h) * FA_PAGE_TOKENS * Gemma4Config::FA_HEAD_DIM * 2;
+                    size_t db = (size_t)h * fcap_b + (size_t)tok0 * Gemma4Config::FA_HEAD_DIM * 2;
+                    mm_enc_copy_buf(ctx_, fa_k_cache_[v].buf, fa_k_cache_[v].offset + sb,
+                                    p_fa_k_[v].buf, p_fa_k_[v].offset + db, bytes);
+                    mm_enc_copy_buf(ctx_, fa_v_cache_[v].buf, fa_v_cache_[v].offset + sb,
+                                    p_fa_v_[v].buf, p_fa_v_[v].offset + db, bytes);
+                }
             }
         }
         size_t scap_b = (size_t)Gemma4Config::SWA_RING * Gemma4Config::SWA_HEAD_DIM * 2;
@@ -4197,7 +4582,9 @@ private:
     }
 
     void restore_prefix_snapshot(int slot, const PrefixSnapshot& snap, uint32_t restore_len) {
-        if (!p_arena_) return;
+        if (!p_arena_ || restore_len == 0u || restore_len > pfx_max_ctx_) return;
+        if (!ensure_fa_pages(slot, restore_len)) return;
+        uint32_t need_pg = (restore_len + FA_PAGE_TOKENS - 1u) / FA_PAGE_TOKENS;
         uint32_t swa_cnt = std::min(restore_len, Gemma4Config::SWA_WINDOW);
         uint32_t dst_swa_base = restore_len - swa_cnt;
         uint32_t sn_swa_start = snap.len - snap.swa_len;
@@ -4209,17 +4596,21 @@ private:
 
         mm_cmd_begin(ctx_);
         mm_enc_begin(ctx_);
-        size_t fa_bytes = (size_t)restore_len * Gemma4Config::FA_HEAD_DIM * 2;
-        size_t fcap_b   = (size_t)max_ctx_ * Gemma4Config::FA_HEAD_DIM * 2;
+        size_t fcap_b = (size_t)pfx_max_ctx_ * Gemma4Config::FA_HEAD_DIM * 2;
         for (uint32_t v = 0; v < Gemma4Config::NUM_FA_LAYERS; ++v) {
-            size_t slot_b = (size_t)slot * fa_kv_stride_ * 2;
-            for (uint32_t h = 0; h < Gemma4Config::FA_KV_HEADS; ++h) {
-                size_t sb = (size_t)h * fcap_b;
-                size_t db = slot_b + (size_t)h * fcap_b;
-                mm_enc_copy_buf(ctx_, p_fa_k_[v].buf, p_fa_k_[v].offset + sb,
-                                fa_k_cache_[v].buf, fa_k_cache_[v].offset + db, fa_bytes);
-                mm_enc_copy_buf(ctx_, p_fa_v_[v].buf, p_fa_v_[v].offset + sb,
-                                fa_v_cache_[v].buf, fa_v_cache_[v].offset + db, fa_bytes);
+            for (uint32_t pg = 0; pg < need_pg; ++pg) {
+                uint32_t phys  = slot_fa_pages_[slot][pg];
+                uint32_t tok0  = pg * FA_PAGE_TOKENS;
+                uint32_t cnt_t = std::min<uint32_t>(FA_PAGE_TOKENS, restore_len - tok0);
+                size_t bytes   = (size_t)cnt_t * Gemma4Config::FA_HEAD_DIM * 2;
+                for (uint32_t h = 0; h < Gemma4Config::FA_KV_HEADS; ++h) {
+                    size_t sb = (size_t)h * fcap_b + (size_t)tok0 * Gemma4Config::FA_HEAD_DIM * 2;
+                    size_t db = ((size_t)phys * Gemma4Config::FA_KV_HEADS + h) * FA_PAGE_TOKENS * Gemma4Config::FA_HEAD_DIM * 2;
+                    mm_enc_copy_buf(ctx_, p_fa_k_[v].buf, p_fa_k_[v].offset + sb,
+                                    fa_k_cache_[v].buf, fa_k_cache_[v].offset + db, bytes);
+                    mm_enc_copy_buf(ctx_, p_fa_v_[v].buf, p_fa_v_[v].offset + sb,
+                                    fa_v_cache_[v].buf, fa_v_cache_[v].offset + db, bytes);
+                }
             }
         }
         size_t scap_b = (size_t)Gemma4Config::SWA_RING * Gemma4Config::SWA_HEAD_DIM * 2;
@@ -4279,15 +4670,29 @@ private:
     std::unique_ptr<MetalArena> w_arena_;
     std::unique_ptr<MetalArena> s_arena_;
     std::unique_ptr<MetalArena> p_arena_;
+    std::unique_ptr<MetalArena> mm_arena_;
     static constexpr uint32_t PFX_SWA_CAP = Gemma4Config::SWA_WINDOW + 128u;
     Slice p_swa_k_[Gemma4Config::NUM_SWA_LAYERS], p_swa_v_[Gemma4Config::NUM_SWA_LAYERS];
     Slice p_fa_k_[Gemma4Config::NUM_FA_LAYERS],   p_fa_v_[Gemma4Config::NUM_FA_LAYERS];
     Slice p_df_k_[Gemma4Config::DF_LAYERS],       p_df_v_[Gemma4Config::DF_LAYERS];
     Gemma4Weights weights_;
 
-    uint32_t max_ctx_ = 32768;
+    uint32_t max_ctx_ = 262144;
     uint32_t num_slots_ = MAX_SLOTS;
-    uint32_t swa_kv_stride_ = 0, fa_kv_stride_ = 0, df_kv_stride_ = 0;
+    uint32_t max_pages_per_slot_ = 256;
+    uint32_t fa_pool_pages_ = 768;
+    uint32_t pfx_max_ctx_ = PFX_MAX_CTX;
+    uint32_t swa_kv_stride_ = 0, df_kv_stride_ = 0;
+
+    Slice s_fa_page_table_;
+    std::priority_queue<uint32_t, std::vector<uint32_t>, std::greater<uint32_t>> free_fa_pages_;
+    std::vector<uint32_t> slot_fa_pages_[MAX_SLOTS];
+    bool slot_busy_[MAX_SLOTS] = {};
+    uint64_t slot_last_use_[MAX_SLOTS] = {};
+    uint64_t slot_use_clock_ = 0;
+    bool slot_has_mm_[MAX_SLOTS] = {};
+
+    Slice s_mm_pos_, s_mm_emb_, s_bidir_bounds_;
 
     uint32_t slot_seq_len_[MAX_SLOTS] = {};
     uint32_t slot_df_len_[MAX_SLOTS] = {};
@@ -4361,6 +4766,7 @@ private:
 
     MMPipeline* p_first_touch_ = nullptr;
     MMPipeline* p_embed_mlx8_ = nullptr;
+    MMPipeline* p_mm_scatter_bf16_ = nullptr;
     MMPipeline* p_rms_norm_ = nullptr;
     MMPipeline* p_rms_norm_hsum_ = nullptr;
     MMPipeline* p_post_add_prenorm_ = nullptr;
@@ -4466,6 +4872,8 @@ private:
     MMPipeline* p_fa_prefill_bk128_ = nullptr;
     MMPipeline* p_swa_prefill_sk_ = nullptr;
     MMPipeline* p_fa_prefill_sk_ = nullptr;
+    MMPipeline* p_swa_prefill_bidir_ = nullptr;
+    MMPipeline* p_fa_prefill_bidir_ = nullptr;
     MMPipeline* p_prefill_sk_red_ = nullptr;
     MMPipeline* p_quant_i8_ = nullptr;
     MMPipeline* p_geglu_quant_i8_ = nullptr;

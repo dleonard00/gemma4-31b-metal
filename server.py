@@ -31,7 +31,7 @@ TOK_NEWLINE = 107        # "\n"
 
 class Gemma4MetalLib:
     def __init__(self, dylib_path: str, model_dir: str, metallib_path: str,
-                 dflash_dir: str = "", solospec_dir: str = "", max_ctx: int = 32768):
+                 dflash_dir: str = "", solospec_dir: str = "", max_ctx: int = 262144):
         self.lib = ctypes.CDLL(dylib_path)
 
         self.lib.gemma4_create_v2.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]
@@ -573,7 +573,7 @@ def main():
     p.add_argument("--dflash-dir", default=default_dflash_dir, help="Path to DFlash2 drafter weights; empty string disables DFlash2 (env: DRAFT_DIR or GEMMA4_DFLASH_DIR)")
     p.add_argument("--solospec-dir", default=os.environ.get("GEMMA4_SOLOSPEC_DIR", ""), help="Path to SoloSpec LoRA + LiteTree weights once published by NVIDIA (env: GEMMA4_SOLOSPEC_DIR)")
     p.add_argument("--draft-mode", choices=["auto", "dflash2", "solospec", "none"], default=os.environ.get("GEMMA4_DRAFT_MODE", "auto"), help="Speculative drafting mode (default: auto; env: GEMMA4_DRAFT_MODE)")
-    p.add_argument("--max-ctx", type=int, default=int(os.environ.get("GEMMA4_MAX_CTX", os.environ.get("MAX_CTX", "32768"))), help="Max context length per slot (default: 32768, env: MAX_CTX or GEMMA4_MAX_CTX)")
+    p.add_argument("--max-ctx", type=int, default=int(os.environ.get("GEMMA4_MAX_CTX", os.environ.get("MAX_CTX", "262144"))), help="Max context length per slot (default: 262144, env: MAX_CTX or GEMMA4_MAX_CTX)")
     p.add_argument("--model-name", default=os.environ.get("GEMMA4_MODEL_NAME", "gemma-4-31b-it-metal"), help="Reported OpenAI/Anthropic model ID (default: gemma-4-31b-it-metal)")
     args = p.parse_args()
 

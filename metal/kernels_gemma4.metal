@@ -63,6 +63,28 @@ kernel void embed_gather_mlx8(
     }
 }
 
+// Scatter post-scale (or scaled) multimodal BF16 embeddings into hidden[local_pos[i], :]
+struct MmScatterParams { uint32_t n_mm, H; float scale; };
+kernel void mm_scatter_embeds_bf16(
+    device const uint32_t* local_pos [[buffer(0)]],
+    device const bfloat* mm_embeds   [[buffer(1)]],
+    device bfloat* hidden            [[buffer(2)]],
+    constant MmScatterParams& p      [[buffer(3)]],
+    uint tgid                        [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]]
+) {
+    if (tgid >= p.n_mm) return;
+    uint pos = local_pos[tgid];
+    uint H4 = p.H >> 2;
+    device const bfloat4* src = (device const bfloat4*)(mm_embeds + (uint64_t)tgid * p.H);
+    device bfloat4* dst = (device bfloat4*)(hidden + (uint64_t)pos * p.H);
+    if (p.scale == 1.0f) {
+        for (uint i = tid; i < H4; i += 256u) dst[i] = src[i];
+    } else {
+        for (uint i = tid; i < H4; i += 256u) dst[i] = bfloat4(float4(src[i]) * p.scale);
+    }
+}
+
 struct RmsNormParams { uint32_t B, D; float eps; };
 kernel void rms_norm_bf16(
     device const bfloat* x [[buffer(0)]],
@@ -2817,27 +2839,29 @@ kernel void g4_swa_prefill_nax_256(
 
 // ============================================================================
 // 7. Gemma-4 Global Attention (HD=512, 32 Q, 4 KV, k_eq_v=True, Proportional RoPE 25%, scale=1.0)
+//    Elastic Paged KV Pool: PAGE_TOKENS=1024 (1<<10), [POOL_PAGES, 4, 1024, 512] BF16
 // ============================================================================
 
 struct G4FaPrepParams {
-    uint32_t B, q_heads, kv_heads, qkv_dim, max_ctx, q_head_major, slot_stride;
+    uint32_t B, q_heads, kv_heads, qkv_dim, max_pages, q_head_major, pad0;
     float rope_theta, eps;
 };
 // Grid = (32 + 4 = 36, B), TG = (256) (each thread handles d=tid and d2=tid+256!)
 kernel void g4_fa_prep_keqv_512(
-    device const bfloat* qk       [[buffer(0)]], // [B, 18432]: Q(16384) + K(2048)
-    device const bfloat* q_norm_w [[buffer(1)]], // [512]
-    device const bfloat* k_norm_w [[buffer(2)]], // [512]
-    device const int32_t* slot_ids[[buffer(3)]], // [B]
-    device const uint32_t* pos_ids[[buffer(4)]], // [B]
-    device bfloat* q_out          [[buffer(5)]], // [B, 32, 512] or [32, B, 512]
-    device bfloat* k_cache        [[buffer(6)]], // [MAX_SLOTS, 4, max_ctx, 512]
-    device bfloat* v_cache        [[buffer(7)]], // [MAX_SLOTS, 4, max_ctx, 512]
-    constant G4FaPrepParams& p    [[buffer(8)]],
-    uint2 tgid                    [[threadgroup_position_in_grid]],
-    uint tid                      [[thread_index_in_threadgroup]],
-    uint sg                       [[simdgroup_index_in_threadgroup]],
-    uint lane                     [[thread_index_in_simdgroup]]
+    device const bfloat* qk        [[buffer(0)]], // [B, 18432]: Q(16384) + K(2048)
+    device const bfloat* q_norm_w  [[buffer(1)]], // [512]
+    device const bfloat* k_norm_w  [[buffer(2)]], // [512]
+    device const int32_t* slot_ids [[buffer(3)]], // [B]
+    device const uint32_t* pos_ids [[buffer(4)]], // [B]
+    device bfloat* q_out           [[buffer(5)]], // [B, 32, 512] or [32, B, 512]
+    device bfloat* k_cache         [[buffer(6)]], // [POOL_PAGES, 4, 1024, 512]
+    device bfloat* v_cache         [[buffer(7)]], // [POOL_PAGES, 4, 1024, 512]
+    device const uint32_t* page_table [[buffer(8)]], // [MAX_SLOTS, max_pages]
+    constant G4FaPrepParams& p     [[buffer(9)]],
+    uint2 tgid                     [[threadgroup_position_in_grid]],
+    uint tid                       [[thread_index_in_threadgroup]],
+    uint sg                        [[simdgroup_index_in_threadgroup]],
+    uint lane                      [[thread_index_in_simdgroup]]
 ) {
     uint hid = tgid.x, b = tgid.y;
     if (b >= p.B || hid >= p.q_heads + p.kv_heads) return;
@@ -2870,7 +2894,9 @@ kernel void g4_fa_prep_keqv_512(
         device const bfloat* src = row + p.q_heads * 512u + kvh * 512u;
         float v0 = (float)src[tid], v1 = (float)src[tid + 256u];
         float inv = metal::precise::rsqrt(block_sum<256>(v0 * v0 + v1 * v1, sbuf, lane, sg) / 512.0f + p.eps);
-        uint64_t kv_off = (uint64_t)slot * p.slot_stride + ((uint64_t)kvh * p.max_ctx + pos) * 512u;
+        uint phys_pg = page_table[(uint64_t)slot * p.max_pages + (pos >> 10)];
+        uint pg_off  = pos & 1023u;
+        uint64_t kv_off = (((uint64_t)phys_pg * p.kv_heads + kvh) * 1024ull + pg_off) * 512ull;
         // k_eq_v: V = RMSNormNoScale(raw K) BEFORE k_norm!
         v_cache[kv_off + tid]        = (bfloat)(v0 * inv);
         v_cache[kv_off + tid + 256u] = (bfloat)(v1 * inv);
@@ -2889,20 +2915,21 @@ kernel void g4_fa_prep_keqv_512(
     }
 }
 
-struct G4FaAttnParams { uint32_t B, start_pos, slot, q_heads, kv_heads, max_ctx, slot_stride; };
-// Decode SDPA for Gemma-4 Global Attention (HD=512, scale=1.0)
+struct G4FaAttnParams { uint32_t B, start_pos, slot, q_heads, kv_heads, max_pages, pad0; };
+// Decode SDPA for Gemma-4 Global Attention (HD=512, scale=1.0, Elastic Paged KV Pool)
 // Grid = (32, B), TG = (256) (8 SGs x 32 lanes, 4x float4 = 16 dims/lane -> 512 dims!)
 kernel void g4_fa_decode_512(
-    device const bfloat* q_in      [[buffer(0)]],
-    device const bfloat* k_cache   [[buffer(1)]],
-    device const bfloat* v_cache   [[buffer(2)]],
-    device const int32_t* slot_ids [[buffer(3)]],
-    device const uint32_t* pos_ids [[buffer(4)]],
-    device bfloat* out             [[buffer(5)]],
-    constant G4FaAttnParams& p     [[buffer(6)]],
-    uint2 tgid                     [[threadgroup_position_in_grid]],
-    uint sg                        [[simdgroup_index_in_threadgroup]],
-    uint lane                      [[thread_index_in_simdgroup]]
+    device const bfloat* q_in         [[buffer(0)]],
+    device const bfloat* k_cache      [[buffer(1)]],
+    device const bfloat* v_cache      [[buffer(2)]],
+    device const int32_t* slot_ids    [[buffer(3)]],
+    device const uint32_t* pos_ids    [[buffer(4)]],
+    device bfloat* out                [[buffer(5)]],
+    device const uint32_t* page_table [[buffer(6)]],
+    constant G4FaAttnParams& p        [[buffer(7)]],
+    uint2 tgid                        [[threadgroup_position_in_grid]],
+    uint sg                           [[simdgroup_index_in_threadgroup]],
+    uint lane                         [[thread_index_in_simdgroup]]
 ) {
     uint h = tgid.x, b = tgid.y;
     if (h >= p.q_heads || b >= p.B) return;
@@ -2914,23 +2941,27 @@ kernel void g4_fa_decode_512(
     float4 q0 = float4(qp[lane * 4u + 0u]), q1 = float4(qp[lane * 4u + 1u]);
     float4 q2 = float4(qp[lane * 4u + 2u]), q3 = float4(qp[lane * 4u + 3u]);
 
-    device const bfloat* kb = k_cache + (uint64_t)slot * p.slot_stride + (uint64_t)kvh * p.max_ctx * 512u;
-    device const bfloat* vb = v_cache + (uint64_t)slot * p.slot_stride + (uint64_t)kvh * p.max_ctx * 512u;
-
+    device const uint32_t* pt = page_table + (uint64_t)slot * p.max_pages;
     float m = -INFINITY, l = 0.0f;
     float4 o0 = float4(0.0f), o1 = float4(0.0f), o2 = float4(0.0f), o3 = float4(0.0f);
-    for (uint pos = sg; pos < kv_end; pos += 8u) {
-        device const bfloat4* kp = (device const bfloat4*)(kb + (uint64_t)pos * 512u);
-        float sc = simd_sum(dot(q0, float4(kp[lane * 4u + 0u])) + dot(q1, float4(kp[lane * 4u + 1u]))
-                          + dot(q2, float4(kp[lane * 4u + 2u])) + dot(q3, float4(kp[lane * 4u + 3u])));
-        float mn = max(m, sc);
-        float a = (m == -INFINITY) ? 0.0f : exp(m - mn), be = exp(sc - mn);
-        l = l * a + be; m = mn;
-        device const bfloat4* vp = (device const bfloat4*)(vb + (uint64_t)pos * 512u);
-        o0 = o0 * a + float4(vp[lane * 4u + 0u]) * be;
-        o1 = o1 * a + float4(vp[lane * 4u + 1u]) * be;
-        o2 = o2 * a + float4(vp[lane * 4u + 2u]) * be;
-        o3 = o3 * a + float4(vp[lane * 4u + 3u]) * be;
+    for (uint pg_base = 0u; pg_base < kv_end; pg_base += 1024u) {
+        uint phys_pg = pt[pg_base >> 10];
+        uint pg_len  = min(1024u, kv_end - pg_base);
+        device const bfloat* kb = k_cache + ((uint64_t)phys_pg * p.kv_heads + kvh) * (1024ull * 512ull);
+        device const bfloat* vb = v_cache + ((uint64_t)phys_pg * p.kv_heads + kvh) * (1024ull * 512ull);
+        for (uint lp = sg; lp < pg_len; lp += 8u) {
+            device const bfloat4* kp = (device const bfloat4*)(kb + (uint64_t)lp * 512u);
+            float sc = simd_sum(dot(q0, float4(kp[lane * 4u + 0u])) + dot(q1, float4(kp[lane * 4u + 1u]))
+                              + dot(q2, float4(kp[lane * 4u + 2u])) + dot(q3, float4(kp[lane * 4u + 3u])));
+            float mn = max(m, sc);
+            float a = (m == -INFINITY) ? 0.0f : exp(m - mn), be = exp(sc - mn);
+            l = l * a + be; m = mn;
+            device const bfloat4* vp = (device const bfloat4*)(vb + (uint64_t)lp * 512u);
+            o0 = o0 * a + float4(vp[lane * 4u + 0u]) * be;
+            o1 = o1 * a + float4(vp[lane * 4u + 1u]) * be;
+            o2 = o2 * a + float4(vp[lane * 4u + 2u]) * be;
+            o3 = o3 * a + float4(vp[lane * 4u + 3u]) * be;
+        }
     }
     threadgroup float tg_m[8], tg_l[8];
     threadgroup float4 tg_o0[8][32], tg_o1[8][32], tg_o2[8][32], tg_o3[8][32]; // 16 KB
@@ -2956,21 +2987,21 @@ kernel void g4_fa_decode_512(
     }
 }
 
-// Batched BM=8 NAX Verify Attention for Global FA (HD=512, scale=1.0):
-// Reads KV ONCE per 8-token speculative block (8x less KV BW for c1 & c2..c4, especially huge at 4K-32K ctx!)
+// Batched BM=8 NAX Verify Attention for Global FA (HD=512, scale=1.0, Elastic Paged KV Pool)
 // Grid = (32 Q heads, B_streams), TG = (128)
 kernel void g4_fa_verify_nax_512(
-    device const bfloat* q_in      [[buffer(0)]], // [B_tot, 32, 512]
-    device bfloat* k_cache         [[buffer(1)]], // [MAX_SLOTS, 4, max_ctx, 512]
-    device bfloat* v_cache         [[buffer(2)]], // [MAX_SLOTS, 4, max_ctx, 512]
-    device const int32_t* slot_ids [[buffer(3)]],
-    device const uint32_t* pos_ids [[buffer(4)]],
-    device bfloat* out             [[buffer(5)]], // [B_tot, 32, 512]
-    constant G4FaAttnParams& p     [[buffer(6)]], // p.B = B_tot, p.start_pos = block_size
-    uint2 tgid                     [[threadgroup_position_in_grid]],
-    uint tid                       [[thread_index_in_threadgroup]],
-    uint sg                        [[simdgroup_index_in_threadgroup]],
-    uint lane                      [[thread_index_in_simdgroup]]
+    device const bfloat* q_in         [[buffer(0)]], // [B_tot, 32, 512]
+    device bfloat* k_cache            [[buffer(1)]], // [POOL_PAGES, 4, 1024, 512]
+    device bfloat* v_cache            [[buffer(2)]], // [POOL_PAGES, 4, 1024, 512]
+    device const int32_t* slot_ids    [[buffer(3)]],
+    device const uint32_t* pos_ids    [[buffer(4)]],
+    device bfloat* out                [[buffer(5)]], // [B_tot, 32, 512]
+    device const uint32_t* page_table [[buffer(6)]],
+    constant G4FaAttnParams& p        [[buffer(7)]], // p.B = B_tot, p.start_pos = block_size
+    uint2 tgid                        [[threadgroup_position_in_grid]],
+    uint tid                          [[thread_index_in_threadgroup]],
+    uint sg                           [[simdgroup_index_in_threadgroup]],
+    uint lane                         [[thread_index_in_simdgroup]]
 ) {
     uint h = tgid.x, st = tgid.y;
     uint b0, q_cnt;
@@ -3006,34 +3037,40 @@ kernel void g4_fa_verify_nax_512(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     uint kv_end = q_min_pos + q_cnt;
-    device bfloat* k_base = k_cache + (uint64_t)slot * p.slot_stride + (uint64_t)kvh * p.max_ctx * 512u;
-    device bfloat* v_base = v_cache + (uint64_t)slot * p.slot_stride + (uint64_t)kvh * p.max_ctx * 512u;
+    device const uint32_t* pt = page_table + (uint64_t)slot * p.max_pages;
 
     auto tQ = tensor<threadgroup bfloat, extents<int32_t, 512, 8>, tensor_inline>(&smQ[0][0], extents<int32_t, 512, 8>());
-    auto tK = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(k_base, dextents<int32_t, 2>(512, (int32_t)p.max_ctx));
-    auto tV = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(v_base, dextents<int32_t, 2>(512, (int32_t)p.max_ctx));
     auto tP = tensor<threadgroup bfloat, extents<int32_t, 64, 8>, tensor_inline>(&smP[0][0], extents<int32_t, 64, 8>());
+    auto tKV_proto = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(v_cache, dextents<int32_t, 2>(512, 1024));
 
     constexpr auto descQK = matmul2d_descriptor(8, 64, 256, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<descQK, execution_simdgroups<4>> opQK;
     constexpr auto descPV = matmul2d_descriptor(8, 128, 64, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<descPV, execution_simdgroups<4>> opPV;
 
-    auto cO0 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tV.slice(0, 0)), float>();
-    auto cO1 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tV.slice(128, 0)), float>();
-    auto cO2 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tV.slice(256, 0)), float>();
-    auto cO3 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tV.slice(384, 0)), float>();
+    auto cO0 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tKV_proto.slice(0, 0)), float>();
+    auto cO1 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tKV_proto.slice(128, 0)), float>();
+    auto cO2 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tKV_proto.slice(256, 0)), float>();
+    auto cO3 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tKV_proto.slice(384, 0)), float>();
     #pragma clang loop unroll(full)
     for (uint16_t i = 0; i < cO0.get_capacity(); ++i) if (cO0.is_valid_element(i)) { cO0[i] = 0.0f; cO1[i] = 0.0f; cO2[i] = 0.0f; cO3[i] = 0.0f; }
 
     auto mQ0 = tQ.slice(0, 0), mQ1 = tQ.slice(256, 0);
 
     for (uint k0 = 0u; k0 < kv_end; k0 += 64u) {
+        uint phys_pg  = pt[k0 >> 10];
+        uint pg_off   = k0 & 1023u;
+        uint pg_valid = min(1024u, kv_end - (k0 & ~1023u));
+        device bfloat* k_base = k_cache + ((uint64_t)phys_pg * p.kv_heads + kvh) * (1024ull * 512ull);
+        device bfloat* v_base = v_cache + ((uint64_t)phys_pg * p.kv_heads + kvh) * (1024ull * 512ull);
+        auto tK = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(k_base, dextents<int32_t, 2>(512, (int32_t)pg_valid));
+        auto tV = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(v_base, dextents<int32_t, 2>(512, (int32_t)pg_valid));
+
         auto cS = opQK.get_destination_cooperative_tensor<decltype(mQ0), decltype(tK.slice(0, 0)), float>();
         #pragma clang loop unroll(full)
         for (uint16_t i = 0; i < cS.get_capacity(); ++i) if (cS.is_valid_element(i)) cS[i] = 0.0f;
-        auto mK0 = tK.slice(0,   (int32_t)k0);
-        auto mK1 = tK.slice(256, (int32_t)k0);
+        auto mK0 = tK.slice(0,   (int32_t)pg_off);
+        auto mK1 = tK.slice(256, (int32_t)pg_off);
         opQK.run(mQ0, mK0, cS);
         opQK.run(mQ1, mK1, cS);
         #pragma clang loop unroll(full)
@@ -3071,10 +3108,10 @@ kernel void g4_fa_verify_nax_512(
                 cO0[i] *= a; cO1[i] *= a; cO2[i] *= a; cO3[i] *= a;
             }
         }
-        auto mV0 = tV.slice(0,   (int32_t)k0);
-        auto mV1 = tV.slice(128, (int32_t)k0);
-        auto mV2 = tV.slice(256, (int32_t)k0);
-        auto mV3 = tV.slice(384, (int32_t)k0);
+        auto mV0 = tV.slice(0,   (int32_t)pg_off);
+        auto mV1 = tV.slice(128, (int32_t)pg_off);
+        auto mV2 = tV.slice(256, (int32_t)pg_off);
+        auto mV3 = tV.slice(384, (int32_t)pg_off);
         opPV.run(tP, mV0, cO0);
         opPV.run(tP, mV1, cO1);
         opPV.run(tP, mV2, cO2);
@@ -3099,18 +3136,19 @@ kernel void g4_fa_verify_nax_512(
     }
 }
 
-// Move 37: 8-SG BQ=64 KV-Head-Outer SLC-Friendly NAX FlashAttention-2 for Global FA (HD=512, scale=1.0)
-// Grid = (ceil(B / 64), 32 Q heads), TG = (256) -> halves KV reads & keeps each 8:1 GQA KV head inside SLC!
+// Move 37: 8-SG BQ=64 KV-Head-Outer SLC-Friendly NAX FlashAttention-2 for Global FA (HD=512, scale=1.0, Elastic Paged KV Pool)
+// Grid = (ceil(B / 64), 32 Q heads), TG = (256)
 kernel void g4_fa_prefill_nax_512_bq64(
-    device bfloat* q_hm        [[buffer(0)]], // [32, B, 512]
-    device bfloat* k_cache     [[buffer(1)]], // [MAX_SLOTS, 4, max_ctx, 512]
-    device bfloat* v_cache     [[buffer(2)]], // [MAX_SLOTS, 4, max_ctx, 512]
-    device bfloat* out         [[buffer(3)]], // [B, 32, 512]
-    constant G4FaAttnParams& p [[buffer(4)]],
-    uint2 tgid                 [[threadgroup_position_in_grid]],
-    uint tid                   [[thread_index_in_threadgroup]],
-    uint sg                    [[simdgroup_index_in_threadgroup]],
-    uint lane                  [[thread_index_in_simdgroup]]
+    device bfloat* q_hm               [[buffer(0)]], // [32, B, 512]
+    device bfloat* k_cache            [[buffer(1)]], // [POOL_PAGES, 4, 1024, 512]
+    device bfloat* v_cache            [[buffer(2)]], // [POOL_PAGES, 4, 1024, 512]
+    device bfloat* out                [[buffer(3)]], // [B, 32, 512]
+    device const uint32_t* page_table [[buffer(4)]],
+    constant G4FaAttnParams& p        [[buffer(5)]],
+    uint2 tgid                        [[threadgroup_position_in_grid]],
+    uint tid                          [[thread_index_in_threadgroup]],
+    uint sg                           [[simdgroup_index_in_threadgroup]],
+    uint lane                         [[thread_index_in_simdgroup]]
 ) {
     uint qb0 = tgid.x * 64u, h = tgid.y;
     if (h >= p.q_heads || qb0 >= p.B) return;
@@ -3125,13 +3163,11 @@ kernel void g4_fa_prefill_nax_512_bq64(
 
     uint kv_end = p.start_pos + qb0 + q_cnt;
     device bfloat* q_base = q_hm + (uint64_t)h * p.B * 512u;
-    device bfloat* k_base = k_cache + (uint64_t)p.slot * p.slot_stride + (uint64_t)kvh * p.max_ctx * 512u;
-    device bfloat* v_base = v_cache + (uint64_t)p.slot * p.slot_stride + (uint64_t)kvh * p.max_ctx * 512u;
+    device const uint32_t* pt = page_table + (uint64_t)p.slot * p.max_pages;
 
     auto tQ = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(q_base, dextents<int32_t, 2>(512, (int32_t)p.B));
-    auto tK = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(k_base, dextents<int32_t, 2>(512, (int32_t)kv_end));
-    auto tV = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(v_base, dextents<int32_t, 2>(512, (int32_t)kv_end));
     auto tP = tensor<threadgroup bfloat, extents<int32_t, 64, 64>, tensor_inline>(&smP[0][0], extents<int32_t, 64, 64>());
+    auto tKV_proto = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(v_cache, dextents<int32_t, 2>(512, 1024));
 
     constexpr auto descQK = matmul2d_descriptor(64, 64, 256, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<descQK, execution_simdgroups<8>> opQK;
@@ -3140,17 +3176,24 @@ kernel void g4_fa_prefill_nax_512_bq64(
 
     auto mQ0 = tQ.slice(0, (int32_t)qb0);
     auto mQ1 = tQ.slice(256, (int32_t)qb0);
-    auto cO0 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tV.slice(0, 0)), float>();
-    auto cO1 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tV.slice(128, 0)), float>();
-    auto cO2 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tV.slice(256, 0)), float>();
-    auto cO3 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tV.slice(384, 0)), float>();
+    auto cO0 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tKV_proto.slice(0, 0)), float>();
+    auto cO1 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tKV_proto.slice(128, 0)), float>();
+    auto cO2 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tKV_proto.slice(256, 0)), float>();
+    auto cO3 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tKV_proto.slice(384, 0)), float>();
     #pragma clang loop unroll(full)
     for (uint16_t i = 0; i < cO0.get_capacity(); ++i) if (cO0.is_valid_element(i)) { cO0[i]=0; cO1[i]=0; cO2[i]=0; cO3[i]=0; }
 
     for (uint k0 = 0u; k0 < kv_end; k0 += 64u) {
-        uint k_cnt = min(64u, kv_end - k0);
-        auto mK0 = tK.slice(0, (int32_t)k0);
-        auto mK1 = tK.slice(256, (int32_t)k0);
+        uint phys_pg  = pt[k0 >> 10];
+        uint pg_off   = k0 & 1023u;
+        uint pg_valid = min(1024u, kv_end - (k0 & ~1023u));
+        uint k_cnt    = min(64u, kv_end - k0);
+        device bfloat* k_base = k_cache + ((uint64_t)phys_pg * p.kv_heads + kvh) * (1024ull * 512ull);
+        device bfloat* v_base = v_cache + ((uint64_t)phys_pg * p.kv_heads + kvh) * (1024ull * 512ull);
+        auto tK = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(k_base, dextents<int32_t, 2>(512, (int32_t)pg_valid));
+        auto tV = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(v_base, dextents<int32_t, 2>(512, (int32_t)pg_valid));
+        auto mK0 = tK.slice(0, (int32_t)pg_off);
+        auto mK1 = tK.slice(256, (int32_t)pg_off);
         auto cS = opQK.get_destination_cooperative_tensor<decltype(mQ0), decltype(mK0), float>();
         #pragma clang loop unroll(full)
         for (uint16_t i = 0; i < cS.get_capacity(); ++i) if (cS.is_valid_element(i)) cS[i] = 0.0f;
@@ -3206,8 +3249,8 @@ kernel void g4_fa_prefill_nax_512_bq64(
                 cO0[i]*=a; cO1[i]*=a; cO2[i]*=a; cO3[i]*=a;
             }
         }
-        auto mV0 = tV.slice(0,   (int32_t)k0); auto mV1 = tV.slice(128, (int32_t)k0);
-        auto mV2 = tV.slice(256, (int32_t)k0); auto mV3 = tV.slice(384, (int32_t)k0);
+        auto mV0 = tV.slice(0,   (int32_t)pg_off); auto mV1 = tV.slice(128, (int32_t)pg_off);
+        auto mV2 = tV.slice(256, (int32_t)pg_off); auto mV3 = tV.slice(384, (int32_t)pg_off);
         opPV.run(tP, mV0, cO0); opPV.run(tP, mV1, cO1); opPV.run(tP, mV2, cO2); opPV.run(tP, mV3, cO3);
     }
 
@@ -3228,18 +3271,19 @@ kernel void g4_fa_prefill_nax_512_bq64(
     }
 }
 
-// NAX FlashAttention-2 Prefill for Gemma-4 Global Attention (BQ=32, BK=64, HD=512, scale=1.0)
+// NAX FlashAttention-2 Prefill for Gemma-4 Global Attention (BQ=32, BK=64, HD=512, scale=1.0, Elastic Paged KV Pool)
 // Grid = (32, ceil(B / 32)), TG = (128)
 kernel void g4_fa_prefill_nax_512(
-    device bfloat* q_hm        [[buffer(0)]], // [32, B, 512]
-    device bfloat* k_cache     [[buffer(1)]], // [MAX_SLOTS, 4, max_ctx, 512]
-    device bfloat* v_cache     [[buffer(2)]], // [MAX_SLOTS, 4, max_ctx, 512]
-    device bfloat* out         [[buffer(3)]], // [B, 32, 512]
-    constant G4FaAttnParams& p [[buffer(4)]],
-    uint2 tgid                 [[threadgroup_position_in_grid]],
-    uint tid                   [[thread_index_in_threadgroup]],
-    uint sg                    [[simdgroup_index_in_threadgroup]],
-    uint lane                  [[thread_index_in_simdgroup]]
+    device bfloat* q_hm               [[buffer(0)]], // [32, B, 512]
+    device bfloat* k_cache            [[buffer(1)]], // [POOL_PAGES, 4, 1024, 512]
+    device bfloat* v_cache            [[buffer(2)]], // [POOL_PAGES, 4, 1024, 512]
+    device bfloat* out                [[buffer(3)]], // [B, 32, 512]
+    device const uint32_t* page_table [[buffer(4)]],
+    constant G4FaAttnParams& p        [[buffer(5)]],
+    uint2 tgid                        [[threadgroup_position_in_grid]],
+    uint tid                          [[thread_index_in_threadgroup]],
+    uint sg                           [[simdgroup_index_in_threadgroup]],
+    uint lane                         [[thread_index_in_simdgroup]]
 ) {
     uint h = tgid.x, qb0 = tgid.y * 32u;
     if (h >= p.q_heads || qb0 >= p.B) return;
@@ -3254,13 +3298,11 @@ kernel void g4_fa_prefill_nax_512(
 
     uint kv_end = p.start_pos + qb0 + q_cnt;
     device bfloat* q_base = q_hm + (uint64_t)h * p.B * 512u;
-    device bfloat* k_base = k_cache + (uint64_t)p.slot * p.slot_stride + (uint64_t)kvh * p.max_ctx * 512u;
-    device bfloat* v_base = v_cache + (uint64_t)p.slot * p.slot_stride + (uint64_t)kvh * p.max_ctx * 512u;
+    device const uint32_t* pt = page_table + (uint64_t)p.slot * p.max_pages;
 
     auto tQ = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(q_base, dextents<int32_t, 2>(512, (int32_t)p.B));
-    auto tK = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(k_base, dextents<int32_t, 2>(512, (int32_t)kv_end));
-    auto tV = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(v_base, dextents<int32_t, 2>(512, (int32_t)kv_end));
     auto tP = tensor<threadgroup bfloat, extents<int32_t, 64, 32>, tensor_inline>(&smP[0][0], extents<int32_t, 64, 32>());
+    auto tKV_proto = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(v_cache, dextents<int32_t, 2>(512, 1024));
 
     constexpr auto descQK = matmul2d_descriptor(32, 64, 256, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<descQK, execution_simdgroups<4>> opQK;
@@ -3269,17 +3311,24 @@ kernel void g4_fa_prefill_nax_512(
 
     auto mQ0 = tQ.slice(0, (int32_t)qb0);
     auto mQ1 = tQ.slice(256, (int32_t)qb0);
-    auto cO0 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tV.slice(0, 0)), float>();
-    auto cO1 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tV.slice(128, 0)), float>();
-    auto cO2 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tV.slice(256, 0)), float>();
-    auto cO3 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tV.slice(384, 0)), float>();
+    auto cO0 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tKV_proto.slice(0, 0)), float>();
+    auto cO1 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tKV_proto.slice(128, 0)), float>();
+    auto cO2 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tKV_proto.slice(256, 0)), float>();
+    auto cO3 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tKV_proto.slice(384, 0)), float>();
     #pragma clang loop unroll(full)
     for (uint16_t i = 0; i < cO0.get_capacity(); ++i) if (cO0.is_valid_element(i)) { cO0[i]=0; cO1[i]=0; cO2[i]=0; cO3[i]=0; }
 
     for (uint k0 = 0u; k0 < kv_end; k0 += 64u) {
-        uint k_cnt = min(64u, kv_end - k0);
-        auto mK0 = tK.slice(0, (int32_t)k0);
-        auto mK1 = tK.slice(256, (int32_t)k0);
+        uint phys_pg  = pt[k0 >> 10];
+        uint pg_off   = k0 & 1023u;
+        uint pg_valid = min(1024u, kv_end - (k0 & ~1023u));
+        uint k_cnt    = min(64u, kv_end - k0);
+        device bfloat* k_base = k_cache + ((uint64_t)phys_pg * p.kv_heads + kvh) * (1024ull * 512ull);
+        device bfloat* v_base = v_cache + ((uint64_t)phys_pg * p.kv_heads + kvh) * (1024ull * 512ull);
+        auto tK = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(k_base, dextents<int32_t, 2>(512, (int32_t)pg_valid));
+        auto tV = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(v_base, dextents<int32_t, 2>(512, (int32_t)pg_valid));
+        auto mK0 = tK.slice(0, (int32_t)pg_off);
+        auto mK1 = tK.slice(256, (int32_t)pg_off);
         auto cS = opQK.get_destination_cooperative_tensor<decltype(mQ0), decltype(mK0), float>();
         #pragma clang loop unroll(full)
         for (uint16_t i = 0; i < cS.get_capacity(); ++i) if (cS.is_valid_element(i)) cS[i] = 0.0f;
@@ -3319,8 +3368,8 @@ kernel void g4_fa_prefill_nax_512(
                 cO0[i]*=a; cO1[i]*=a; cO2[i]*=a; cO3[i]*=a;
             }
         }
-        auto mV0 = tV.slice(0,   (int32_t)k0); auto mV1 = tV.slice(128, (int32_t)k0);
-        auto mV2 = tV.slice(256, (int32_t)k0); auto mV3 = tV.slice(384, (int32_t)k0);
+        auto mV0 = tV.slice(0,   (int32_t)pg_off); auto mV1 = tV.slice(128, (int32_t)pg_off);
+        auto mV2 = tV.slice(256, (int32_t)pg_off); auto mV3 = tV.slice(384, (int32_t)pg_off);
         opPV.run(tP, mV0, cO0); opPV.run(tP, mV1, cO1); opPV.run(tP, mV2, cO2); opPV.run(tP, mV3, cO3);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -4519,21 +4568,22 @@ kernel void g4_swa_verify_nax_256_tree(
 }
 
 kernel void g4_fa_prep_keqv_512_tree(
-    device const bfloat* qk       [[buffer(0)]],
-    device const bfloat* q_norm_w [[buffer(1)]],
-    device const bfloat* k_norm_w [[buffer(2)]],
-    device const int32_t* slot_ids[[buffer(3)]],
-    device const uint32_t* pos_ids[[buffer(4)]],
-    device bfloat* q_out          [[buffer(5)]],
-    device bfloat* k_cache        [[buffer(6)]],
-    device bfloat* v_cache        [[buffer(7)]],
-    device bfloat* tree_k         [[buffer(8)]], // [3, 4, 8, 512]
-    device bfloat* tree_v         [[buffer(9)]], // [3, 4, 8, 512]
-    constant G4FaPrepParams& p    [[buffer(10)]],
-    uint2 tgid                    [[threadgroup_position_in_grid]],
-    uint tid                      [[thread_index_in_threadgroup]],
-    uint sg                       [[simdgroup_index_in_threadgroup]],
-    uint lane                     [[thread_index_in_simdgroup]]
+    device const bfloat* qk           [[buffer(0)]],
+    device const bfloat* q_norm_w     [[buffer(1)]],
+    device const bfloat* k_norm_w     [[buffer(2)]],
+    device const int32_t* slot_ids    [[buffer(3)]],
+    device const uint32_t* pos_ids    [[buffer(4)]],
+    device bfloat* q_out              [[buffer(5)]],
+    device bfloat* k_cache            [[buffer(6)]],
+    device bfloat* v_cache            [[buffer(7)]],
+    device bfloat* tree_k             [[buffer(8)]], // [4, 4, 8, 512]
+    device bfloat* tree_v             [[buffer(9)]], // [4, 4, 8, 512]
+    device const uint32_t* page_table [[buffer(10)]],
+    constant G4FaPrepParams& p        [[buffer(11)]],
+    uint2 tgid                        [[threadgroup_position_in_grid]],
+    uint tid                          [[thread_index_in_threadgroup]],
+    uint sg                           [[simdgroup_index_in_threadgroup]],
+    uint lane                         [[thread_index_in_simdgroup]]
 ) {
     uint hid = tgid.x, b = tgid.y;
     if (b >= p.B || hid >= p.q_heads + p.kv_heads) return;
@@ -4572,7 +4622,9 @@ kernel void g4_fa_prep_keqv_512_tree(
             r0 = n0 * c - n1 * s; r1 = n1 * c + n0 * s;
         }
         if (br < n_prim) {
-            uint64_t kv_off = (uint64_t)slot * p.slot_stride + ((uint64_t)kvh * p.max_ctx + pos) * 512u;
+            uint phys_pg = page_table[(uint64_t)slot * p.max_pages + (pos >> 10)];
+            uint pg_off  = pos & 1023u;
+            uint64_t kv_off = (((uint64_t)phys_pg * p.kv_heads + kvh) * 1024ull + pg_off) * 512ull;
             v_cache[kv_off + tid] = (bfloat)(v0 * inv); v_cache[kv_off + tid + 256u] = (bfloat)(v1 * inv);
             k_cache[kv_off + tid] = (bfloat)r0;         k_cache[kv_off + tid + 256u] = (bfloat)r1;
         } else {
@@ -4586,19 +4638,20 @@ kernel void g4_fa_prep_keqv_512_tree(
 // Grid = (32 Q heads, n_br), TG = (128) (4 SGs)
 // Supports both c1 (n_prim=1, n_br<=4) and c2..c4 multi-slot straggler tree (n_prim=B_streams, n_br<=8)!
 kernel void g4_fa_verify_nax_512_tree(
-    device const bfloat* q_in      [[buffer(0)]], // [n_br * 8, 32, 512]
-    device bfloat* k_cache         [[buffer(1)]], // [MAX_SLOTS, 4, max_ctx, 512]
-    device bfloat* v_cache         [[buffer(2)]], // [MAX_SLOTS, 4, max_ctx, 512]
-    device const bfloat* tree_k    [[buffer(3)]], // [4, 4, 8, 512]
-    device const bfloat* tree_v    [[buffer(4)]], // [4, 4, 8, 512]
-    device bfloat* out             [[buffer(5)]], // [n_br * 8, 32, 512]
-    constant G4FaAttnParams& p     [[buffer(6)]], // p.B = B_tot, p.slot = n_prim (1..4)
-    device const int32_t* slot_ids [[buffer(7)]], // [B_tot]
-    device const uint32_t* pos_ids [[buffer(8)]], // [B_tot]
-    uint2 tgid                     [[threadgroup_position_in_grid]],
-    uint tid                       [[thread_index_in_threadgroup]],
-    uint sg                        [[simdgroup_index_in_threadgroup]],
-    uint lane                      [[thread_index_in_simdgroup]]
+    device const bfloat* q_in         [[buffer(0)]], // [n_br * 8, 32, 512]
+    device bfloat* k_cache            [[buffer(1)]], // [POOL_PAGES, 4, 1024, 512]
+    device bfloat* v_cache            [[buffer(2)]], // [POOL_PAGES, 4, 1024, 512]
+    device const bfloat* tree_k       [[buffer(3)]], // [4, 4, 8, 512]
+    device const bfloat* tree_v       [[buffer(4)]], // [4, 4, 8, 512]
+    device bfloat* out                [[buffer(5)]], // [n_br * 8, 32, 512]
+    constant G4FaAttnParams& p        [[buffer(6)]], // p.B = B_tot, p.slot = n_prim (1..4)
+    device const int32_t* slot_ids    [[buffer(7)]], // [B_tot]
+    device const uint32_t* pos_ids    [[buffer(8)]], // [B_tot]
+    device const uint32_t* page_table [[buffer(9)]],
+    uint2 tgid                        [[threadgroup_position_in_grid]],
+    uint tid                          [[thread_index_in_threadgroup]],
+    uint sg                           [[simdgroup_index_in_threadgroup]],
+    uint lane                         [[thread_index_in_simdgroup]]
 ) {
     uint h = tgid.x, br = tgid.y;
     uint b0 = br * 8u;
@@ -4627,34 +4680,40 @@ kernel void g4_fa_verify_nax_512_tree(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     uint kv_end = is_prim ? (start_pos + q_cnt) : start_pos;
-    device bfloat* k_base = k_cache + (uint64_t)slot * p.slot_stride + (uint64_t)kvh * p.max_ctx * 512u;
-    device bfloat* v_base = v_cache + (uint64_t)slot * p.slot_stride + (uint64_t)kvh * p.max_ctx * 512u;
+    device const uint32_t* pt = page_table + (uint64_t)slot * p.max_pages;
 
     auto tQ = tensor<threadgroup bfloat, extents<int32_t, 512, 8>, tensor_inline>(&smQ[0][0], extents<int32_t, 512, 8>());
-    auto tK = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(k_base, dextents<int32_t, 2>(512, (int32_t)p.max_ctx));
-    auto tV = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(v_base, dextents<int32_t, 2>(512, (int32_t)p.max_ctx));
     auto tP = tensor<threadgroup bfloat, extents<int32_t, 64, 8>, tensor_inline>(&smP[0][0], extents<int32_t, 64, 8>());
+    auto tKV_proto = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(v_cache, dextents<int32_t, 2>(512, 1024));
 
     constexpr auto descQK = matmul2d_descriptor(8, 64, 256, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<descQK, execution_simdgroups<4>> opQK;
     constexpr auto descPV = matmul2d_descriptor(8, 128, 64, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<descPV, execution_simdgroups<4>> opPV;
 
-    auto cO0 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tV.slice(0, 0)), float>();
-    auto cO1 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tV.slice(128, 0)), float>();
-    auto cO2 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tV.slice(256, 0)), float>();
-    auto cO3 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tV.slice(384, 0)), float>();
+    auto cO0 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tKV_proto.slice(0, 0)), float>();
+    auto cO1 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tKV_proto.slice(128, 0)), float>();
+    auto cO2 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tKV_proto.slice(256, 0)), float>();
+    auto cO3 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tKV_proto.slice(384, 0)), float>();
     #pragma clang loop unroll(full)
     for (uint16_t i = 0; i < cO0.get_capacity(); ++i) if (cO0.is_valid_element(i)) { cO0[i] = 0.0f; cO1[i] = 0.0f; cO2[i] = 0.0f; cO3[i] = 0.0f; }
 
     auto mQ0 = tQ.slice(0, 0), mQ1 = tQ.slice(256, 0);
 
     for (uint k0 = 0u; k0 < kv_end; k0 += 64u) {
+        uint phys_pg  = pt[k0 >> 10];
+        uint pg_off   = k0 & 1023u;
+        uint pg_valid = min(1024u, kv_end - (k0 & ~1023u));
+        device bfloat* k_base = k_cache + ((uint64_t)phys_pg * p.kv_heads + kvh) * (1024ull * 512ull);
+        device bfloat* v_base = v_cache + ((uint64_t)phys_pg * p.kv_heads + kvh) * (1024ull * 512ull);
+        auto tK = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(k_base, dextents<int32_t, 2>(512, (int32_t)pg_valid));
+        auto tV = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(v_base, dextents<int32_t, 2>(512, (int32_t)pg_valid));
+
         auto cS = opQK.get_destination_cooperative_tensor<decltype(mQ0), decltype(tK.slice(0, 0)), float>();
         #pragma clang loop unroll(full)
         for (uint16_t i = 0; i < cS.get_capacity(); ++i) if (cS.is_valid_element(i)) cS[i] = 0.0f;
-        auto mK0 = tK.slice(0,   (int32_t)k0);
-        auto mK1 = tK.slice(256, (int32_t)k0);
+        auto mK0 = tK.slice(0,   (int32_t)pg_off);
+        auto mK1 = tK.slice(256, (int32_t)pg_off);
         opQK.run(mQ0, mK0, cS);
         opQK.run(mQ1, mK1, cS);
         #pragma clang loop unroll(full)
@@ -4693,8 +4752,8 @@ kernel void g4_fa_verify_nax_512_tree(
                 cO0[i] *= a; cO1[i] *= a; cO2[i] *= a; cO3[i] *= a;
             }
         }
-        auto mV0 = tV.slice(0,   (int32_t)k0); auto mV1 = tV.slice(128, (int32_t)k0);
-        auto mV2 = tV.slice(256, (int32_t)k0); auto mV3 = tV.slice(384, (int32_t)k0);
+        auto mV0 = tV.slice(0,   (int32_t)pg_off); auto mV1 = tV.slice(128, (int32_t)pg_off);
+        auto mV2 = tV.slice(256, (int32_t)pg_off); auto mV3 = tV.slice(384, (int32_t)pg_off);
         opPV.run(tP, mV0, cO0); opPV.run(tP, mV1, cO1); opPV.run(tP, mV2, cO2); opPV.run(tP, mV3, cO3);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -5186,7 +5245,7 @@ kernel void gemm_q4_bn16_bk128_m32(
 // ============================================================================
 
 struct G4SwaSkParams { uint32_t B, start_pos, slot, q_heads, kv_heads, window, ring_cap, slot_stride, split_k; };
-struct G4FaSkParams  { uint32_t B, start_pos, slot, q_heads, kv_heads, max_ctx, slot_stride, split_k; };
+struct G4FaSkParams  { uint32_t B, start_pos, slot, q_heads, kv_heads, max_pages, split_k, pad0; };
 struct G4SkRedParams { uint32_t B, q_heads, head_dim, split_k; };
 
 // Grid = (32 Q heads, ceil(B/32), split_k), TG = (128)
@@ -5313,14 +5372,15 @@ kernel void g4_swa_prefill_nax_256_sk(
     }
 }
 
-// Grid = (32 Q heads, ceil(B/32), split_k), TG = (128)
+// Grid = (32 Q heads, ceil(B/32), split_k), TG = (256)
 kernel void g4_fa_prefill_nax_512_sk(
-    device bfloat* q_hm         [[buffer(0)]],
-    device bfloat* k_cache      [[buffer(1)]],
-    device bfloat* v_cache      [[buffer(2)]],
-    device float* o_part        [[buffer(3)]], // [split_k, B, 32, 512] unnormalized float
-    device float2* ml_part      [[buffer(4)]], // [split_k, B, 32] (m, l)
-    constant G4FaSkParams& p    [[buffer(5)]],
+    device bfloat* q_hm               [[buffer(0)]],
+    device bfloat* k_cache            [[buffer(1)]],
+    device bfloat* v_cache            [[buffer(2)]],
+    device float* o_part              [[buffer(3)]], // [split_k, B, 32, 512] unnormalized float
+    device float2* ml_part            [[buffer(4)]], // [split_k, B, 32] (m, l)
+    device const uint32_t* page_table [[buffer(5)]],
+    constant G4FaSkParams& p          [[buffer(6)]],
     uint3 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {
@@ -5350,13 +5410,11 @@ kernel void g4_fa_prefill_nax_512_sk(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     device bfloat* q_base = q_hm + (uint64_t)h * p.B * 512u;
-    device bfloat* k_base = k_cache + (uint64_t)p.slot * p.slot_stride + (uint64_t)kvh * p.max_ctx * 512u;
-    device bfloat* v_base = v_cache + (uint64_t)p.slot * p.slot_stride + (uint64_t)kvh * p.max_ctx * 512u;
+    device const uint32_t* pt = page_table + (uint64_t)p.slot * p.max_pages;
 
     auto tQ = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(q_base, dextents<int32_t, 2>(512, (int32_t)p.B));
-    auto tK = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(k_base, dextents<int32_t, 2>(512, (int32_t)kv_end));
-    auto tV = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(v_base, dextents<int32_t, 2>(512, (int32_t)kv_end));
     auto tP = tensor<threadgroup bfloat, extents<int32_t, 64, 32>, tensor_inline>(&smP[0][0], extents<int32_t, 64, 32>());
+    auto tKV_proto = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(v_cache, dextents<int32_t, 2>(512, 1024));
 
     constexpr auto descQK = matmul2d_descriptor(32, 64, 256, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<descQK, execution_simdgroups<8>> opQK;
@@ -5365,18 +5423,25 @@ kernel void g4_fa_prefill_nax_512_sk(
 
     auto mQ0 = tQ.slice(0, (int32_t)qb0);
     auto mQ1 = tQ.slice(256, (int32_t)qb0);
-    auto cO0 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tV.slice(0, 0)), float>();
-    auto cO1 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tV.slice(128, 0)), float>();
-    auto cO2 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tV.slice(256, 0)), float>();
-    auto cO3 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tV.slice(384, 0)), float>();
+    auto cO0 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tKV_proto.slice(0, 0)), float>();
+    auto cO1 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tKV_proto.slice(128, 0)), float>();
+    auto cO2 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tKV_proto.slice(256, 0)), float>();
+    auto cO3 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tKV_proto.slice(384, 0)), float>();
     #pragma clang loop unroll(full)
     for (uint16_t i = 0; i < cO0.get_capacity(); ++i) if (cO0.is_valid_element(i)) { cO0[i]=0; cO1[i]=0; cO2[i]=0; cO3[i]=0; }
 
     constexpr float LOG2E = 1.4426950408889634f;
     for (uint k0 = k_start; k0 < k_end; k0 += 64u) {
-        uint k_cnt = min(64u, k_end - k0);
-        auto mK0 = tK.slice(0, (int32_t)k0);
-        auto mK1 = tK.slice(256, (int32_t)k0);
+        uint phys_pg  = pt[k0 >> 10];
+        uint pg_off   = k0 & 1023u;
+        uint pg_valid = min(1024u, k_end - (k0 & ~1023u));
+        uint k_cnt    = min(64u, k_end - k0);
+        device bfloat* k_base = k_cache + ((uint64_t)phys_pg * p.kv_heads + kvh) * (1024ull * 512ull);
+        device bfloat* v_base = v_cache + ((uint64_t)phys_pg * p.kv_heads + kvh) * (1024ull * 512ull);
+        auto tK = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(k_base, dextents<int32_t, 2>(512, (int32_t)pg_valid));
+        auto tV = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(v_base, dextents<int32_t, 2>(512, (int32_t)pg_valid));
+        auto mK0 = tK.slice(0, (int32_t)pg_off);
+        auto mK1 = tK.slice(256, (int32_t)pg_off);
         auto cS = opQK.get_destination_cooperative_tensor<decltype(mQ0), decltype(mK0), float>();
         #pragma clang loop unroll(full)
         for (uint16_t i = 0; i < cS.get_capacity(); ++i) if (cS.is_valid_element(i)) cS[i] = 0.0f;
@@ -5417,8 +5482,8 @@ kernel void g4_fa_prefill_nax_512_sk(
                 cO0[i]*=a; cO1[i]*=a; cO2[i]*=a; cO3[i]*=a;
             }
         }
-        auto mV0 = tV.slice(0,   (int32_t)k0); auto mV1 = tV.slice(128, (int32_t)k0);
-        auto mV2 = tV.slice(256, (int32_t)k0); auto mV3 = tV.slice(384, (int32_t)k0);
+        auto mV0 = tV.slice(0,   (int32_t)pg_off); auto mV1 = tV.slice(128, (int32_t)pg_off);
+        auto mV2 = tV.slice(256, (int32_t)pg_off); auto mV3 = tV.slice(384, (int32_t)pg_off);
         opPV.run(tP, mV0, cO0); opPV.run(tP, mV1, cO1); opPV.run(tP, mV2, cO2); opPV.run(tP, mV3, cO3);
     }
 
@@ -6020,19 +6085,20 @@ kernel void g4_swa_decode_256_tree(
     }
 }
 
-// Exact FP32 Tree Decode SDPA for Global FA (HD=512) matching g4_fa_decode_512 bit-for-bit!
+// Exact FP32 Tree Decode SDPA for Global FA (HD=512, Elastic Paged KV Pool)
 // Grid = (32, B_tot), TG = (256)
 kernel void g4_fa_decode_512_tree(
-    device const bfloat* q_in      [[buffer(0)]],
-    device const bfloat* k_cache   [[buffer(1)]],
-    device const bfloat* v_cache   [[buffer(2)]],
-    device const bfloat* tree_k    [[buffer(3)]],
-    device const bfloat* tree_v    [[buffer(4)]],
-    device bfloat* out             [[buffer(5)]],
-    constant G4FaAttnParams& p     [[buffer(6)]],
-    uint2 tgid                     [[threadgroup_position_in_grid]],
-    uint sg                        [[simdgroup_index_in_threadgroup]],
-    uint lane                      [[thread_index_in_simdgroup]]
+    device const bfloat* q_in         [[buffer(0)]],
+    device const bfloat* k_cache      [[buffer(1)]],
+    device const bfloat* v_cache      [[buffer(2)]],
+    device const bfloat* tree_k       [[buffer(3)]],
+    device const bfloat* tree_v       [[buffer(4)]],
+    device bfloat* out                [[buffer(5)]],
+    constant G4FaAttnParams& p        [[buffer(6)]],
+    device const uint32_t* page_table [[buffer(7)]],
+    uint2 tgid                        [[threadgroup_position_in_grid]],
+    uint sg                           [[simdgroup_index_in_threadgroup]],
+    uint lane                         [[thread_index_in_simdgroup]]
 ) {
     uint h = tgid.x, b = tgid.y;
     if (h >= p.q_heads || b >= p.B) return;
@@ -6044,8 +6110,7 @@ kernel void g4_fa_decode_512_tree(
     float4 q0 = float4(qp[lane * 4u + 0u]), q1 = float4(qp[lane * 4u + 1u]);
     float4 q2 = float4(qp[lane * 4u + 2u]), q3 = float4(qp[lane * 4u + 3u]);
 
-    device const bfloat* kb = k_cache + (uint64_t)p.slot * p.slot_stride + (uint64_t)kvh * p.max_ctx * 512u;
-    device const bfloat* vb = v_cache + (uint64_t)p.slot * p.slot_stride + (uint64_t)kvh * p.max_ctx * 512u;
+    device const uint32_t* pt = page_table + (uint64_t)p.slot * p.max_pages;
     uint64_t tbase = (br > 0u) ? (((uint64_t)(br - 1u) * p.kv_heads + kvh) * 8u * 512u) : 0ull;
 
     float m = -INFINITY, l = 0.0f;
@@ -6054,8 +6119,11 @@ kernel void g4_fa_decode_512_tree(
         device const bfloat4* kp;
         device const bfloat4* vp;
         if (br == 0u || pos < p.start_pos) {
-            kp = (device const bfloat4*)(kb + (uint64_t)pos * 512u);
-            vp = (device const bfloat4*)(vb + (uint64_t)pos * 512u);
+            uint phys_pg = pt[pos >> 10];
+            uint pg_off  = pos & 1023u;
+            uint64_t kv_off = (((uint64_t)phys_pg * p.kv_heads + kvh) * 1024ull + pg_off) * 512ull;
+            kp = (device const bfloat4*)(k_cache + kv_off);
+            vp = (device const bfloat4*)(v_cache + kv_off);
         } else {
             uint64_t toff = tbase + (uint64_t)(pos - p.start_pos) * 512u;
             kp = (device const bfloat4*)(tree_k + toff);
@@ -6097,11 +6165,12 @@ kernel void g4_fa_decode_512_tree(
 
 
 kernel void g4_fa_prefill_nax_512_bq32_bk128_8sg(
-    device bfloat* q_hm        [[buffer(0)]],
-    device bfloat* k_cache     [[buffer(1)]],
-    device bfloat* v_cache     [[buffer(2)]],
-    device bfloat* out         [[buffer(3)]],
-    constant G4FaAttnParams& p [[buffer(4)]],
+    device bfloat* q_hm               [[buffer(0)]],
+    device bfloat* k_cache            [[buffer(1)]],
+    device bfloat* v_cache            [[buffer(2)]],
+    device bfloat* out                [[buffer(3)]],
+    device const uint32_t* page_table [[buffer(4)]],
+    constant G4FaAttnParams& p        [[buffer(5)]],
     uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {
@@ -6119,13 +6188,11 @@ kernel void g4_fa_prefill_nax_512_bq32_bk128_8sg(
     uint kv_end = p.start_pos + qb0 + q_cnt;
     constexpr float LOG2E = 1.4426950408889634f;
     device bfloat* q_base = q_hm + (uint64_t)h * p.B * 512u;
-    device bfloat* k_base = k_cache + (uint64_t)p.slot * p.slot_stride + (uint64_t)kvh * p.max_ctx * 512u;
-    device bfloat* v_base = v_cache + (uint64_t)p.slot * p.slot_stride + (uint64_t)kvh * p.max_ctx * 512u;
+    device const uint32_t* pt = page_table + (uint64_t)p.slot * p.max_pages;
 
     auto tQ = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(q_base, dextents<int32_t, 2>(512, (int32_t)p.B));
-    auto tK = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(k_base, dextents<int32_t, 2>(512, (int32_t)kv_end));
-    auto tV = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(v_base, dextents<int32_t, 2>(512, (int32_t)kv_end));
     auto tP = tensor<threadgroup bfloat, extents<int32_t, 128, 32>, tensor_inline>(&smP[0][0], extents<int32_t, 128, 32>());
+    auto tKV_proto = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(v_cache, dextents<int32_t, 2>(512, 1024));
 
     constexpr auto descQK = matmul2d_descriptor(32, 128, 256, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<descQK, execution_simdgroups<8>> opQK;
@@ -6133,16 +6200,23 @@ kernel void g4_fa_prefill_nax_512_bq32_bk128_8sg(
     matmul2d<descPV, execution_simdgroups<8>> opPV;
 
     auto mQ0 = tQ.slice(0, (int32_t)qb0), mQ1 = tQ.slice(256, (int32_t)qb0);
-    auto cO0 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tV.slice(0, 0)), float>();
-    auto cO1 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tV.slice(128, 0)), float>();
-    auto cO2 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tV.slice(256, 0)), float>();
-    auto cO3 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tV.slice(384, 0)), float>();
+    auto cO0 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tKV_proto.slice(0, 0)), float>();
+    auto cO1 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tKV_proto.slice(128, 0)), float>();
+    auto cO2 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tKV_proto.slice(256, 0)), float>();
+    auto cO3 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tKV_proto.slice(384, 0)), float>();
     #pragma clang loop unroll(full)
     for (uint16_t i = 0; i < cO0.get_capacity(); ++i) if (cO0.is_valid_element(i)) { cO0[i]=0; cO1[i]=0; cO2[i]=0; cO3[i]=0; }
 
     for (uint k0 = 0u; k0 < kv_end; k0 += 128u) {
-        uint k_cnt = min(128u, kv_end - k0);
-        auto mK0 = tK.slice(0, (int32_t)k0), mK1 = tK.slice(256, (int32_t)k0);
+        uint phys_pg  = pt[k0 >> 10];
+        uint pg_off   = k0 & 1023u;
+        uint pg_valid = min(1024u, kv_end - (k0 & ~1023u));
+        uint k_cnt    = min(128u, kv_end - k0);
+        device bfloat* k_base = k_cache + ((uint64_t)phys_pg * p.kv_heads + kvh) * (1024ull * 512ull);
+        device bfloat* v_base = v_cache + ((uint64_t)phys_pg * p.kv_heads + kvh) * (1024ull * 512ull);
+        auto tK = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(k_base, dextents<int32_t, 2>(512, (int32_t)pg_valid));
+        auto tV = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(v_base, dextents<int32_t, 2>(512, (int32_t)pg_valid));
+        auto mK0 = tK.slice(0, (int32_t)pg_off), mK1 = tK.slice(256, (int32_t)pg_off);
         auto cS = opQK.get_destination_cooperative_tensor<decltype(mQ0), decltype(mK0), float>();
         #pragma clang loop unroll(full)
         for (uint16_t i = 0; i < cS.get_capacity(); ++i) if (cS.is_valid_element(i)) cS[i] = 0.0f;
@@ -6204,9 +6278,304 @@ kernel void g4_fa_prefill_nax_512_bq32_bk128_8sg(
                 cO0[i]*=a; cO1[i]*=a; cO2[i]*=a; cO3[i]*=a;
             }
         }
-        auto mV0 = tV.slice(0, (int32_t)k0), mV1 = tV.slice(128, (int32_t)k0);
-        auto mV2 = tV.slice(256, (int32_t)k0), mV3 = tV.slice(384, (int32_t)k0);
+        auto mV0 = tV.slice(0, (int32_t)pg_off), mV1 = tV.slice(128, (int32_t)pg_off);
+        auto mV2 = tV.slice(256, (int32_t)pg_off), mV3 = tV.slice(384, (int32_t)pg_off);
         opPV.run(tP, mV0, cO0); opPV.run(tP, mV1, cO1); opPV.run(tP, mV2, cO2); opPV.run(tP, mV3, cO3);
+    }
+
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cO0.get_capacity(); ++i) {
+        if (cO0.is_valid_element(i)) {
+            auto idx = cO0.get_multidimensional_index(i);
+            uint col = (uint)idx[0], rr = (uint)idx[1];
+            if (rr < q_cnt) {
+                float inv_l = (sm_l[rr] > 0.0f) ? (1.0f / sm_l[rr]) : 0.0f;
+                uint64_t dst = ((uint64_t)(qb0 + rr) * p.q_heads + h) * 512u;
+                out[dst + col]        = (bfloat)(cO0[i] * inv_l);
+                out[dst + 128u + col] = (bfloat)(cO1[i] * inv_l);
+                out[dst + 256u + col] = (bfloat)(cO2[i] * inv_l);
+                out[dst + 384u + col] = (bfloat)(cO3[i] * inv_l);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 14. Gemma-4 Vision Bidirectional Prefill NAX FlashAttention-2 Kernels
+//     Allows (q, k) whenever causal_ok(q, k) OR (k in [bd.x, bd.y)) where
+//     bd = bidir_bounds[q_local] is the half-open [start, end) vision span
+//     containing q (or {0, 0} for text tokens). Unused on text-only prompts!
+// ============================================================================
+
+// Sliding Attention (HD=256, BQ=32, BK=64, 4-SG, scale=1.0) with Vision Bidir Overlay
+// Grid = (32, ceil(B / 32)), TG = (128)
+kernel void g4_swa_prefill_nax_256_bidir(
+    device bfloat* q_hm            [[buffer(0)]], // [32, B, 256]
+    device bfloat* k_ring          [[buffer(1)]], // [MAX_SLOTS, 16, ring_cap, 256]
+    device bfloat* v_ring          [[buffer(2)]], // [MAX_SLOTS, 16, ring_cap, 256]
+    device bfloat* out             [[buffer(3)]], // [B, 32, 256]
+    device const uint2* bidir_bnds [[buffer(4)]], // [B] half-open [s, e) or {0, 0}
+    constant G4SwaAttnParams& p    [[buffer(5)]],
+    uint2 tgid                     [[threadgroup_position_in_grid]],
+    uint tid                       [[thread_index_in_threadgroup]],
+    uint sg                        [[simdgroup_index_in_threadgroup]],
+    uint lane                      [[thread_index_in_simdgroup]]
+) {
+    uint h = tgid.x, qb0 = tgid.y * 32u;
+    if (h >= p.q_heads || qb0 >= p.B) return;
+    uint q_cnt = min(32u, p.B - qb0);
+    uint kvh = h / (p.q_heads / p.kv_heads);
+
+    threadgroup float  smS[32][64];
+    threadgroup bfloat smP[32][64];
+    threadgroup float  sm_m[32], sm_l[32], sm_alpha[32];
+    if (tid < 32u) { sm_m[tid] = -INFINITY; sm_l[tid] = 0.0f; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint q_min_pos = p.start_pos + qb0;
+    uint causal_kv_end = q_min_pos + q_cnt;
+    uint kv_end = causal_kv_end;
+    uint kv_min = (q_min_pos + 1u > p.window) ? (q_min_pos + 1u - p.window) : 0u;
+    for (uint r = 0u; r < q_cnt; ++r) {
+        uint2 bd = bidir_bnds[qb0 + r];
+        if (bd.y > kv_end) kv_end = bd.y;
+        if (bd.y > 0u && bd.x < kv_min) kv_min = bd.x;
+    }
+    uint k_start = kv_min & ~63u;
+    uint mask = p.ring_cap - 1u;
+
+    device bfloat* q_base = q_hm + (uint64_t)h * p.B * 256u;
+    device bfloat* k_base = k_ring + (uint64_t)p.slot * p.slot_stride + (uint64_t)kvh * p.ring_cap * 256u;
+    device bfloat* v_base = v_ring + (uint64_t)p.slot * p.slot_stride + (uint64_t)kvh * p.ring_cap * 256u;
+
+    auto tQ = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(q_base, dextents<int32_t, 2>(256, (int32_t)p.B));
+    auto tK = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(k_base, dextents<int32_t, 2>(256, (int32_t)p.ring_cap));
+    auto tV = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(v_base, dextents<int32_t, 2>(256, (int32_t)p.ring_cap));
+    auto tP = tensor<threadgroup bfloat, extents<int32_t, 64, 32>, tensor_inline>(&smP[0][0], extents<int32_t, 64, 32>());
+
+    constexpr auto descQK = matmul2d_descriptor(32, 64, 256, false, true, false);
+    matmul2d<descQK, execution_simdgroups<4>> opQK;
+    constexpr auto descPV = matmul2d_descriptor(32, 128, 64, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<descPV, execution_simdgroups<4>> opPV;
+
+    auto mQ = tQ.slice(0, (int32_t)qb0);
+    auto cO0 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tV.slice(0, 0)), float>();
+    auto cO1 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tV.slice(128, 0)), float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cO0.get_capacity(); ++i) if (cO0.is_valid_element(i)) { cO0[i] = 0.0f; cO1[i] = 0.0f; }
+
+    constexpr float LOG2E = 1.4426950408889634f;
+    uint max_win_lo = (causal_kv_end > p.window) ? (causal_kv_end - p.window) : 0u;
+    for (uint k0 = k_start; k0 < kv_end; k0 += 64u) {
+        uint rp0 = k0 & mask;
+        auto mK = tK.slice(0, (int32_t)rp0);
+        auto cS = opQK.get_destination_cooperative_tensor<decltype(mQ), decltype(mK), float>();
+        opQK.run(mQ, mK, cS);
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cS.get_capacity(); ++i) {
+            if (cS.is_valid_element(i)) {
+                auto idx = cS.get_multidimensional_index(i);
+                smS[(uint)idx[1]][(uint)idx[0]] = cS[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        bool full_valid = (q_cnt == 32u) && (k0 >= max_win_lo) && (k0 + 63u <= q_min_pos);
+        if (full_valid) {
+            for (uint rr = sg; rr < 32u; rr += 4u) {
+                uint c0 = lane, c1 = lane + 32u;
+                float s0 = smS[rr][c0], s1 = smS[rr][c1];
+                float rm = simd_max(max(s0, s1));
+                float mo = sm_m[rr], mn = max(mo, rm);
+                float alpha = (mo == -INFINITY) ? 0.0f : metal::fast::exp2((mo - mn) * LOG2E);
+                float e0 = metal::fast::exp2((s0 - mn) * LOG2E);
+                float e1 = metal::fast::exp2((s1 - mn) * LOG2E);
+                float ps = simd_sum(e0 + e1);
+                smP[rr][c0] = (bfloat)e0; smP[rr][c1] = (bfloat)e1;
+                if (lane == 0u) { sm_alpha[rr] = alpha; sm_l[rr] = sm_l[rr] * alpha + ps; sm_m[rr] = mn; }
+            }
+        } else {
+            for (uint rr = sg; rr < 32u; rr += 4u) {
+                uint qpos = p.start_pos + qb0 + rr;
+                uint win_lo = (qpos + 1u > p.window) ? (qpos + 1u - p.window) : 0u;
+                uint2 bd = (rr < q_cnt) ? bidir_bnds[qb0 + rr] : uint2(0u, 0u);
+                uint c0 = lane, c1 = lane + 32u;
+                uint p0_pos = k0 + c0, p1_pos = k0 + c1;
+                bool v0 = (rr < q_cnt) && (p0_pos < kv_end) &&
+                          (((p0_pos >= win_lo) && (p0_pos <= qpos)) || ((p0_pos >= bd.x) && (p0_pos < bd.y)));
+                bool v1 = (rr < q_cnt) && (p1_pos < kv_end) &&
+                          (((p1_pos >= win_lo) && (p1_pos <= qpos)) || ((p1_pos >= bd.x) && (p1_pos < bd.y)));
+                float s0 = v0 ? smS[rr][c0] : -INFINITY;
+                float s1 = v1 ? smS[rr][c1] : -INFINITY;
+                float rm = simd_max(max(s0, s1));
+                float mo = sm_m[rr], mn = max(mo, rm);
+                float alpha = (mo == -INFINITY) ? 0.0f : metal::fast::exp2((mo - mn) * LOG2E);
+                float e0 = v0 ? metal::fast::exp2((s0 - mn) * LOG2E) : 0.0f;
+                float e1 = v1 ? metal::fast::exp2((s1 - mn) * LOG2E) : 0.0f;
+                float ps = simd_sum(e0 + e1);
+                smP[rr][c0] = (bfloat)e0; smP[rr][c1] = (bfloat)e1;
+                if (lane == 0u) { sm_alpha[rr] = alpha; sm_l[rr] = sm_l[rr] * alpha + ps; sm_m[rr] = mn; }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cO0.get_capacity(); ++i) {
+            if (cO0.is_valid_element(i)) {
+                auto idx = cO0.get_multidimensional_index(i);
+                float a = sm_alpha[(uint)idx[1]];
+                cO0[i] *= a; cO1[i] *= a;
+            }
+        }
+        auto mV0 = tV.slice(0,   (int32_t)rp0);
+        auto mV1 = tV.slice(128, (int32_t)rp0);
+        opPV.run(tP, mV0, cO0);
+        opPV.run(tP, mV1, cO1);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cO0.get_capacity(); ++i) {
+        if (cO0.is_valid_element(i)) {
+            auto idx = cO0.get_multidimensional_index(i);
+            uint col = (uint)idx[0], rr = (uint)idx[1];
+            if (rr < q_cnt) {
+                float inv_l = (sm_l[rr] > 0.0f) ? (1.0f / sm_l[rr]) : 0.0f;
+                uint64_t dst = ((uint64_t)(qb0 + rr) * p.q_heads + h) * 256u;
+                out[dst + col]        = (bfloat)(cO0[i] * inv_l);
+                out[dst + 128u + col] = (bfloat)(cO1[i] * inv_l);
+            }
+        }
+    }
+}
+
+// Global Full Attention (HD=512, BQ=32, BK=128, 8-SG, Elastic Paged KV Pool) with Vision Bidir Overlay
+// Grid = (ceil(B / 32), 32 Q heads), TG = (256)
+kernel void g4_fa_prefill_nax_512_bidir(
+    device bfloat* q_hm               [[buffer(0)]],
+    device bfloat* k_cache            [[buffer(1)]],
+    device bfloat* v_cache            [[buffer(2)]],
+    device bfloat* out                [[buffer(3)]],
+    device const uint32_t* page_table [[buffer(4)]],
+    device const uint2* bidir_bnds    [[buffer(5)]],
+    constant G4FaAttnParams& p        [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+) {
+    uint qb0 = tgid.x * 32u, h = tgid.y;
+    if (h >= p.q_heads || qb0 >= p.B) return;
+    uint q_cnt = min(32u, p.B - qb0);
+    uint kvh = h / (p.q_heads / p.kv_heads);
+
+    threadgroup float  smS[32][128];
+    threadgroup bfloat smP[32][128];
+    threadgroup float  sm_m[32], sm_l[32], sm_alpha[32];
+    if (tid < 32u) { sm_m[tid] = -INFINITY; sm_l[tid] = 0.0f; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint kv_end = p.start_pos + qb0 + q_cnt;
+    for (uint r = 0u; r < q_cnt; ++r) {
+        uint2 bd = bidir_bnds[qb0 + r];
+        if (bd.y > kv_end) kv_end = bd.y;
+    }
+    constexpr float LOG2E = 1.4426950408889634f;
+    device bfloat* q_base = q_hm + (uint64_t)h * p.B * 512u;
+    device const uint32_t* pt = page_table + (uint64_t)p.slot * p.max_pages;
+
+    auto tQ = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(q_base, dextents<int32_t, 2>(512, (int32_t)p.B));
+    auto tP = tensor<threadgroup bfloat, extents<int32_t, 128, 32>, tensor_inline>(&smP[0][0], extents<int32_t, 128, 32>());
+    auto tKV_proto = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(v_cache, dextents<int32_t, 2>(512, 1024));
+
+    constexpr auto descQK = matmul2d_descriptor(32, 128, 256, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<descQK, execution_simdgroups<8>> opQK;
+    constexpr auto descPV = matmul2d_descriptor(32, 128, 128, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<descPV, execution_simdgroups<8>> opPV;
+
+    auto mQ0 = tQ.slice(0, (int32_t)qb0), mQ1 = tQ.slice(256, (int32_t)qb0);
+    auto cO0 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tKV_proto.slice(0, 0)), float>();
+    auto cO1 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tKV_proto.slice(128, 0)), float>();
+    auto cO2 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tKV_proto.slice(256, 0)), float>();
+    auto cO3 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tKV_proto.slice(384, 0)), float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cO0.get_capacity(); ++i) if (cO0.is_valid_element(i)) { cO0[i]=0; cO1[i]=0; cO2[i]=0; cO3[i]=0; }
+
+    for (uint k0 = 0u; k0 < kv_end; k0 += 128u) {
+        uint phys_pg  = pt[k0 >> 10];
+        uint pg_off   = k0 & 1023u;
+        uint pg_valid = min(1024u, kv_end - (k0 & ~1023u));
+        uint k_cnt    = min(128u, kv_end - k0);
+        device bfloat* k_base = k_cache + ((uint64_t)phys_pg * p.kv_heads + kvh) * (1024ull * 512ull);
+        device bfloat* v_base = v_cache + ((uint64_t)phys_pg * p.kv_heads + kvh) * (1024ull * 512ull);
+        auto tK = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(k_base, dextents<int32_t, 2>(512, (int32_t)pg_valid));
+        auto tV = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(v_base, dextents<int32_t, 2>(512, (int32_t)pg_valid));
+        auto mK0 = tK.slice(0, (int32_t)pg_off), mK1 = tK.slice(256, (int32_t)pg_off);
+        auto cS = opQK.get_destination_cooperative_tensor<decltype(mQ0), decltype(mK0), float>();
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cS.get_capacity(); ++i) if (cS.is_valid_element(i)) cS[i] = 0.0f;
+        opQK.run(mQ0, mK0, cS);
+        opQK.run(mQ1, mK1, cS);
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cS.get_capacity(); ++i) {
+            if (cS.is_valid_element(i)) {
+                auto idx = cS.get_multidimensional_index(i);
+                smS[(uint)idx[1]][(uint)idx[0]] = cS[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        bool full_valid = (q_cnt == 32u) && (k_cnt == 128u) && (k0 + 127u <= p.start_pos + qb0);
+        if (full_valid) {
+            for (uint rr = sg; rr < 32u; rr += 8u) {
+                float s0 = smS[rr][lane], s1 = smS[rr][lane+32u], s2 = smS[rr][lane+64u], s3 = smS[rr][lane+96u];
+                float rm = simd_max(max(max(s0, s1), max(s2, s3)));
+                float mo = sm_m[rr], mn = max(mo, rm);
+                float alpha = (mo == -INFINITY) ? 0.0f : metal::fast::exp2((mo - mn) * LOG2E);
+                float e0 = metal::fast::exp2((s0 - mn) * LOG2E), e1 = metal::fast::exp2((s1 - mn) * LOG2E);
+                float e2 = metal::fast::exp2((s2 - mn) * LOG2E), e3 = metal::fast::exp2((s3 - mn) * LOG2E);
+                float ps = simd_sum(e0 + e1 + e2 + e3);
+                smP[rr][lane] = (bfloat)e0; smP[rr][lane+32u] = (bfloat)e1;
+                smP[rr][lane+64u] = (bfloat)e2; smP[rr][lane+96u] = (bfloat)e3;
+                if (lane == 0u) { sm_alpha[rr] = alpha; sm_l[rr] = sm_l[rr] * alpha + ps; sm_m[rr] = mn; }
+            }
+        } else {
+            for (uint rr = sg; rr < 32u; rr += 8u) {
+                uint qpos = p.start_pos + qb0 + rr;
+                uint2 bd = (rr < q_cnt) ? bidir_bnds[qb0 + rr] : uint2(0u, 0u);
+                uint c0 = lane, c1 = lane+32u, c2 = lane+64u, c3 = lane+96u;
+                uint p0 = k0 + c0, p1 = k0 + c1, p2 = k0 + c2, p3 = k0 + c3;
+                bool v0 = (rr < q_cnt) && (c0 < k_cnt) && ((p0 <= qpos) || ((p0 >= bd.x) && (p0 < bd.y)));
+                bool v1 = (rr < q_cnt) && (c1 < k_cnt) && ((p1 <= qpos) || ((p1 >= bd.x) && (p1 < bd.y)));
+                bool v2 = (rr < q_cnt) && (c2 < k_cnt) && ((p2 <= qpos) || ((p2 >= bd.x) && (p2 < bd.y)));
+                bool v3 = (rr < q_cnt) && (c3 < k_cnt) && ((p3 <= qpos) || ((p3 >= bd.x) && (p3 < bd.y)));
+                float s0 = v0 ? smS[rr][c0] : -INFINITY, s1 = v1 ? smS[rr][c1] : -INFINITY;
+                float s2 = v2 ? smS[rr][c2] : -INFINITY, s3 = v3 ? smS[rr][c3] : -INFINITY;
+                float rm = simd_max(max(max(s0, s1), max(s2, s3)));
+                float mo = sm_m[rr], mn = max(mo, rm);
+                float alpha = (mo == -INFINITY) ? 0.0f : metal::fast::exp2((mo - mn) * LOG2E);
+                float e0 = v0 ? metal::fast::exp2((s0 - mn) * LOG2E) : 0.0f;
+                float e1 = v1 ? metal::fast::exp2((s1 - mn) * LOG2E) : 0.0f;
+                float e2 = v2 ? metal::fast::exp2((s2 - mn) * LOG2E) : 0.0f;
+                float e3 = v3 ? metal::fast::exp2((s3 - mn) * LOG2E) : 0.0f;
+                float ps = simd_sum(e0 + e1 + e2 + e3);
+                smP[rr][c0] = (bfloat)e0; smP[rr][c1] = (bfloat)e1;
+                smP[rr][c2] = (bfloat)e2; smP[rr][c3] = (bfloat)e3;
+                if (lane == 0u) { sm_alpha[rr] = alpha; sm_l[rr] = sm_l[rr] * alpha + ps; sm_m[rr] = mn; }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cO0.get_capacity(); ++i) {
+            if (cO0.is_valid_element(i)) {
+                auto idx = cO0.get_multidimensional_index(i);
+                float a = sm_alpha[(uint)idx[1]];
+                cO0[i]*=a; cO1[i]*=a; cO2[i]*=a; cO3[i]*=a;
+            }
+        }
+        auto mV0 = tV.slice(0, (int32_t)pg_off), mV1 = tV.slice(128, (int32_t)pg_off);
+        auto mV2 = tV.slice(256, (int32_t)pg_off), mV3 = tV.slice(384, (int32_t)pg_off);
+        opPV.run(tP, mV0, cO0); opPV.run(tP, mV1, cO1); opPV.run(tP, mV2, cO2); opPV.run(tP, mV3, cO3);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     #pragma clang loop unroll(full)

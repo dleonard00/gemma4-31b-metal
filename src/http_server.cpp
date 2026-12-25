@@ -11,6 +11,7 @@
 // ============================================================================
 #include "engine.hpp"
 #include "spm_detok.hpp"
+#include "mm_sidecar_client.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -628,6 +629,8 @@ struct StreamEvent {
 
 struct GenRequest {
     std::vector<int32_t> prompt_ids;
+    bool is_multimodal = false;
+    MMPrefillInput mm;
     int max_tokens = 2048;
     float temperature = 0.0f;
     float top_p = 1.0f;
@@ -652,6 +655,16 @@ struct GenRequest {
     bool pop_event(StreamEvent& out) {
         std::unique_lock<std::mutex> lk(q_mu);
         q_cv.wait(lk, [&]() { return !q.empty(); });
+        out = q.front();
+        q.pop_front();
+        return true;
+    }
+
+    bool pop_event_for(StreamEvent& out, int timeout_ms) {
+        std::unique_lock<std::mutex> lk(q_mu);
+        if (!q_cv.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&]() { return !q.empty(); })) {
+            return false;
+        }
         out = q.front();
         q.pop_front();
         return true;
@@ -770,6 +783,7 @@ public:
     }
 
     void release_slot_id(uint32_t sid) {
+        eng->set_slot_busy((int)sid, false);
         active.erase(sid);
         free_slots.push_back(sid);
     }
@@ -811,6 +825,10 @@ public:
             }
             if (to_admit.empty()) break;
 
+            // Elastic FA page-pool backpressure: if active slots hold too many pages, defer large requests cleanly
+            uint32_t avail_pages = eng->fa_reclaimable_pages();
+            uint32_t reserved_pages = 0u;
+            std::vector<std::shared_ptr<GenRequest>> deferred;
             std::vector<std::shared_ptr<GenRequest>> bat_reqs;
             std::vector<std::shared_ptr<GenRequest>> single_reqs;
             uint32_t bat_toks = 0u;
@@ -823,13 +841,29 @@ public:
                     req->push_event(done);
                     continue;
                 }
-                if (plen <= 256u && bat_toks + plen <= Gemma4Engine::PREFILL_CHUNK && !eng->has_prefix_hit(req->prompt_ids)) {
+                uint32_t need_pg = (plen + Gemma4Engine::FA_PAGE_TOKENS - 1u) / Gemma4Engine::FA_PAGE_TOKENS;
+                uint32_t margin = (!active.empty() || reserved_pages > 0u) ? 1u : 0u;
+                if (reserved_pages + need_pg + margin > avail_pages) {
+                    if (!active.empty() || reserved_pages > 0u) {
+                        deferred.push_back(std::move(req));
+                        continue;
+                    }
+                }
+                reserved_pages += need_pg;
+                if (!req->is_multimodal && plen <= 256u && bat_toks + plen <= Gemma4Engine::PREFILL_CHUNK && !eng->has_prefix_hit(req->prompt_ids)) {
                     bat_reqs.push_back(std::move(req));
                     bat_toks += plen;
                 } else {
                     single_reqs.push_back(std::move(req));
                 }
             }
+            if (!deferred.empty()) {
+                std::lock_guard<std::mutex> lk(pend_mu);
+                for (auto it = deferred.rbegin(); it != deferred.rend(); ++it) {
+                    pending.push_front(std::move(*it));
+                }
+            }
+            if (bat_reqs.empty() && single_reqs.empty()) break;
             if (bat_reqs.size() == 1u) {
                 single_reqs.insert(single_reqs.begin(), std::move(bat_reqs[0]));
                 bat_reqs.clear();
@@ -849,6 +883,7 @@ public:
                 for (uint32_t i = 0; i < n_bat; ++i) {
                     uint32_t sid = free_slots.front();
                     free_slots.erase(free_slots.begin());
+                    eng->set_slot_busy((int)sid, true);
                     auto& req = bat_reqs[i];
                     uint32_t plen = (uint32_t)req->prompt_ids.size();
                     ActiveSlot& sl = sls[i];
@@ -872,10 +907,26 @@ public:
                     sl.rng = rngs[i];
                     sl.cached_tokens = 0;
                     sl.cur_tok = first_toks[i];
-                    bool done_now = handle_tokens(sl, &first_toks[i], 1);
-                    if (sl.prompt_tokens >= 128u) snap_sids.push_back(sl.slot_id);
-                    if (done_now) free_slots.push_back(sl.slot_id);
-                    else active[sl.slot_id] = std::move(sl);
+                    bool done_now = false;
+                    if (first_toks[i] < 0) {
+                        StreamEvent done;
+                        done.type = StreamEvent::DONE;
+                        done.prompt_tokens = sl.prompt_tokens;
+                        done.finish_length = true;
+                        sl.req->push_event(done);
+                        done_now = true;
+                    } else {
+                        done_now = handle_tokens(sl, &first_toks[i], 1);
+                        if (sl.prompt_tokens >= 128u && sl.prompt_tokens <= Gemma4Engine::PFX_MAX_CTX) {
+                            snap_sids.push_back(sl.slot_id);
+                        }
+                    }
+                    if (done_now) {
+                        eng->set_slot_busy((int)sl.slot_id, false);
+                        free_slots.push_back(sl.slot_id);
+                    } else {
+                        active[sl.slot_id] = std::move(sl);
+                    }
                 }
                 for (uint32_t sid : snap_sids) eng->commit_pending_prefix_snapshot((int)sid);
                 sync_stats();
@@ -884,6 +935,7 @@ public:
             for (auto& req : single_reqs) {
                 uint32_t sid = free_slots.front();
                 free_slots.erase(free_slots.begin());
+                eng->set_slot_busy((int)sid, true);
                 uint32_t plen = (uint32_t)req->prompt_ids.size();
 
                 ActiveSlot sl;
@@ -894,24 +946,52 @@ public:
 
                 uint32_t cached = 0;
                 double pf_ms = 0.0;
-                int32_t first_tok = eng->prefill_slot_cached(
-                    (int)sid, req->prompt_ids, eng->dflash_enabled(),
-                    req->temperature, req->top_k, req->top_p, sl.rng, &cached, &pf_ms
-                );
+                int32_t first_tok = -1;
+                if (req->is_multimodal) {
+                    req->mm.input_ids = std::move(req->prompt_ids);
+                    first_tok = eng->prefill_slot_multimodal(
+                        (int)sid, req->mm, eng->dflash_enabled(),
+                        req->temperature, req->top_k, req->top_p, sl.rng, &pf_ms
+                    );
+                    // Free multimodal BF16 payload immediately after prefill to keep RSS minimal!
+                    req->mm.mm_embeds_bf16.clear(); req->mm.mm_embeds_bf16.shrink_to_fit();
+                    req->mm.mm_positions.clear();   req->mm.mm_positions.shrink_to_fit();
+                    req->mm.bidir_spans.clear();    req->mm.bidir_spans.shrink_to_fit();
+                    req->mm.input_ids.clear();      req->mm.input_ids.shrink_to_fit();
+                    cached = 0;
+                } else {
+                    first_tok = eng->prefill_slot_cached(
+                        (int)sid, req->prompt_ids, eng->dflash_enabled(),
+                        req->temperature, req->top_k, req->top_p, sl.rng, &cached, &pf_ms
+                    );
+                }
                 sl.cached_tokens = cached;
                 sl.cur_tok = first_tok;
 
-                bool done_now = handle_tokens(sl, &first_tok, 1);
-                if (plen >= 128u) {
-                    eng->commit_pending_prefix_snapshot((int)sid);
+                bool done_now = false;
+                if (first_tok < 0) {
+                    StreamEvent done;
+                    done.type = StreamEvent::DONE;
+                    done.prompt_tokens = sl.prompt_tokens;
+                    done.cached_tokens = cached;
+                    done.finish_length = true;
+                    sl.req->push_event(done);
+                    done_now = true;
+                } else {
+                    done_now = handle_tokens(sl, &first_tok, 1);
+                    if (!req->is_multimodal && plen >= 128u && plen <= Gemma4Engine::PFX_MAX_CTX) {
+                        eng->commit_pending_prefix_snapshot((int)sid);
+                    }
                 }
                 sync_stats();
                 if (done_now) {
+                    eng->set_slot_busy((int)sid, false);
                     free_slots.push_back(sid);
                 } else {
                     active[sid] = std::move(sl);
                 }
             }
+            if (!deferred.empty()) break;
         }
     }
 
@@ -919,8 +999,9 @@ public:
         *out_cnt = 0;
         if (rem_tokens <= 0) return 0;
         int slot = (int)sl.slot_id;
-        uint32_t room = (eng->seq_len(slot) + 1u < eng->max_ctx()) ? (eng->max_ctx() - eng->seq_len(slot) - 1u) : 0u;
-        if (room == 0u) return -3;
+        uint32_t slen = eng->seq_len(slot);
+        uint32_t room = (slen + 1u < eng->max_ctx()) ? (eng->max_ctx() - slen - 1u) : 0u;
+        if (room == 0u || !eng->ensure_fa_pages(slot, slen + 1u)) return -3;
 
         // 1. Zero-Cost Escalating 6-Gram Prompt-Lookup Hybrid (0.00ms draft on refactors; 100% lossless!)
         if (eng->ngram_enabled() && rem_tokens >= 8 && room >= 66u) {
@@ -944,6 +1025,7 @@ public:
             int32_t bonus = eng->dflash2_step_slot(
                 slot, sl.cur_tok, sl.req->temperature, sl.req->top_k, sl.req->top_p, sl.rng, em
             );
+            if (bonus < 0 || em.empty()) return -3;
             int cnt = std::min<int>((int)em.size(), rem_tokens);
             for (int i = 0; i < cnt; ++i) out_buf[i] = em[i];
             *out_cnt = cnt;
@@ -952,8 +1034,9 @@ public:
         }
 
         // 3. Pure AR fallback (--draft-mode none or near max_ctx)
-        int32_t sid = slot, nxt = 0;
+        int32_t sid = slot, nxt = -1;
         eng->forward_batch_decode(&sid, &sl.cur_tok, 1u, &nxt);
+        if (nxt < 0) return -3;
         if (sl.req->temperature > 0.0f) {
             auto dist = Gemma4Engine::build_filtered_dist(
                 eng->last_logits(0), Gemma4Config::VOCAB_SIZE,
@@ -1007,19 +1090,31 @@ public:
                 int n_em = 0;
                 int rc = step_c1_slot(sl, rem, out_buf, &n_em);
                 sync_stats();
-                if (rc != 0 || n_em <= 0 || handle_tokens(sl, out_buf, n_em)) {
+                if (rc != 0 || n_em <= 0) {
+                    StreamEvent done;
+                    done.type = StreamEvent::DONE;
+                    done.prompt_tokens = sl.prompt_tokens;
+                    done.cached_tokens = sl.cached_tokens;
+                    done.gen_tokens = sl.gen_tokens;
+                    done.finish_length = true;
+                    sl.req->push_event(done);
+                    release_slot_id(sid);
+                } else if (handle_tokens(sl, out_buf, n_em)) {
                     release_slot_id(sid);
                 }
             } else {
                 uint32_t n_act = 0;
                 bool all_df_room = eng->dflash_enabled();
-                bool any_oom = false;
+                std::vector<uint32_t> oom_sids;
                 for (auto& kv : active) {
                     if (n_act >= max_slots) break;
                     uint32_t sid = kv.first;
                     auto& sl = kv.second;
                     uint32_t slen = eng->seq_len((int)sid);
-                    if (slen + 1u >= eng->max_ctx()) { any_oom = true; break; }
+                    if (slen + 1u >= eng->max_ctx() || !eng->ensure_fa_pages((int)sid, slen + 1u)) {
+                        oom_sids.push_back(sid);
+                        continue;
+                    }
                     if (slen + 10u >= eng->max_ctx() || eng->df_len((int)sid) != slen) all_df_room = false;
                     sids[n_act]    = (int32_t)sid;
                     anchors[n_act] = sl.cur_tok;
@@ -1029,20 +1124,19 @@ public:
                     rngs[n_act]    = sl.rng;
                     ++n_act;
                 }
-                if (any_oom) {
-                    for (uint32_t i = 0; i < n_act; ++i) {
-                        uint32_t sid = (uint32_t)sids[i];
-                        auto& sl = active[sid];
-                        StreamEvent done;
-                        done.type = StreamEvent::DONE;
-                        done.prompt_tokens = sl.prompt_tokens;
-                        done.cached_tokens = sl.cached_tokens;
-                        done.gen_tokens = sl.gen_tokens;
-                        sl.req->push_event(done);
-                        release_slot_id(sid);
-                    }
-                    continue;
+                for (uint32_t sid : oom_sids) {
+                    auto& sl = active[sid];
+                    StreamEvent done;
+                    done.type = StreamEvent::DONE;
+                    done.prompt_tokens = sl.prompt_tokens;
+                    done.cached_tokens = sl.cached_tokens;
+                    done.gen_tokens = sl.gen_tokens;
+                    done.finish_length = true;
+                    sl.req->push_event(done);
+                    release_slot_id(sid);
                 }
+                if (n_act == 0u) continue;
+                if (n_act == 1u) continue; // Re-enter single-slot fast path on next iteration!
                 if (all_df_room) {
                     eng->dflash2_batch_step_k7(sids, anchors, temps, top_ks, top_ps, rngs, n_act, out_batch, cnts);
                     sync_stats();
@@ -1051,7 +1145,18 @@ public:
                         auto& sl = active[sid];
                         sl.rng = rngs[i];
                         int cnt = cnts[i];
-                        if (cnt > 0) sl.cur_tok = out_batch[i * 8u + (uint32_t)(cnt - 1)];
+                        if (cnt <= 0) {
+                            StreamEvent done;
+                            done.type = StreamEvent::DONE;
+                            done.prompt_tokens = sl.prompt_tokens;
+                            done.cached_tokens = sl.cached_tokens;
+                            done.gen_tokens = sl.gen_tokens;
+                            done.finish_length = true;
+                            sl.req->push_event(done);
+                            release_slot_id(sid);
+                            continue;
+                        }
+                        sl.cur_tok = out_batch[i * 8u + (uint32_t)(cnt - 1)];
                         if (handle_tokens(sl, out_batch + i * 8u, cnt)) {
                             release_slot_id(sid);
                         }
@@ -1064,6 +1169,17 @@ public:
                         uint32_t sid = (uint32_t)sids[i];
                         auto& sl = active[sid];
                         int32_t nxt = argmax_ids[i];
+                        if (nxt < 0) {
+                            StreamEvent done;
+                            done.type = StreamEvent::DONE;
+                            done.prompt_tokens = sl.prompt_tokens;
+                            done.cached_tokens = sl.cached_tokens;
+                            done.gen_tokens = sl.gen_tokens;
+                            done.finish_length = true;
+                            sl.req->push_event(done);
+                            release_slot_id(sid);
+                            continue;
+                        }
                         if (sl.req->temperature > 0.0f) {
                             auto dist = Gemma4Engine::build_filtered_dist(
                                 eng->last_logits(i), Gemma4Config::VOCAB_SIZE,
@@ -1090,6 +1206,7 @@ struct ServerCtx {
     NativeEngineWorker* worker = nullptr;
     SpmDetokenizer* detok = nullptr;
     TokenizerClient* tok_client = nullptr;
+    mm_sidecar::Client* mm_client = nullptr;
     std::string model_name = "gemma-4-31b-it-metal";
 };
 
@@ -1145,6 +1262,11 @@ static bool send_chunk_end(int fd) {
     return send_all(fd, "0\r\n\r\n", 5);
 }
 
+static constexpr size_t MAX_HTTP_HEADER_BYTES = 256ull * 1024ull;
+static constexpr size_t MAX_HTTP_BODY_BYTES   = 256ull * 1024ull * 1024ull; // 256 MiB (262K prompts + 10+ base64 images)
+
+enum class HttpReadStatus { OK, CLOSED, TOO_LARGE, BAD_REQUEST };
+
 struct HttpRequest {
     std::string method;
     std::string path;
@@ -1152,22 +1274,23 @@ struct HttpRequest {
     bool keep_alive = true;
 };
 
-static bool read_http_request(int fd, std::string& buf, HttpRequest& req) {
+static HttpReadStatus read_http_request(int fd, std::string& buf, HttpRequest& req) {
     size_t hdr_end = std::string::npos;
-    char tmp[8192];
+    char tmp[65536];
     while ((hdr_end = buf.find("\r\n\r\n")) == std::string::npos) {
+        if (buf.size() > MAX_HTTP_HEADER_BYTES) return HttpReadStatus::TOO_LARGE;
         ssize_t r = ::recv(fd, tmp, sizeof(tmp), 0);
-        if (r <= 0) return false;
+        if (r <= 0) return HttpReadStatus::CLOSED;
         buf.append(tmp, (size_t)r);
-        if (buf.size() > 64 * 1024 * 1024) return false;
     }
+    if (hdr_end > MAX_HTTP_HEADER_BYTES) return HttpReadStatus::TOO_LARGE;
     std::string hdrs = buf.substr(0, hdr_end);
     buf.erase(0, hdr_end + 4);
 
     size_t sp1 = hdrs.find(' ');
-    if (sp1 == std::string::npos) return false;
+    if (sp1 == std::string::npos) return HttpReadStatus::BAD_REQUEST;
     size_t sp2 = hdrs.find(' ', sp1 + 1);
-    if (sp2 == std::string::npos) return false;
+    if (sp2 == std::string::npos) return HttpReadStatus::BAD_REQUEST;
     req.method = hdrs.substr(0, sp1);
     req.path = hdrs.substr(sp1 + 1, sp2 - sp1 - 1);
     size_t qpos = req.path.find('?');
@@ -1190,6 +1313,7 @@ static bool read_http_request(int fd, std::string& buf, HttpRequest& req) {
             while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.erase(v.begin());
             if (k == "content-length") {
                 content_length = (size_t)std::strtoull(v.c_str(), nullptr, 10);
+                if (content_length > MAX_HTTP_BODY_BYTES) return HttpReadStatus::TOO_LARGE;
             } else if (k == "connection") {
                 std::string vl = v;
                 for (char& c : vl) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
@@ -1208,16 +1332,20 @@ static bool read_http_request(int fd, std::string& buf, HttpRequest& req) {
         while (true) {
             size_t crlf = std::string::npos;
             while ((crlf = buf.find("\r\n")) == std::string::npos) {
+                if (buf.size() > 64u) return HttpReadStatus::BAD_REQUEST;
                 ssize_t r = ::recv(fd, tmp, sizeof(tmp), 0);
-                if (r <= 0) return false;
+                if (r <= 0) return HttpReadStatus::CLOSED;
                 buf.append(tmp, (size_t)r);
             }
             size_t csz = (size_t)std::strtoull(buf.substr(0, crlf).c_str(), nullptr, 16);
             buf.erase(0, crlf + 2);
+            if (csz > MAX_HTTP_BODY_BYTES || req.body.size() + csz > MAX_HTTP_BODY_BYTES) {
+                return HttpReadStatus::TOO_LARGE;
+            }
             if (csz == 0) {
                 while (buf.size() < 2) {
                     ssize_t r = ::recv(fd, tmp, sizeof(tmp), 0);
-                    if (r <= 0) return false;
+                    if (r <= 0) return HttpReadStatus::CLOSED;
                     buf.append(tmp, (size_t)r);
                 }
                 buf.erase(0, 2);
@@ -1225,22 +1353,23 @@ static bool read_http_request(int fd, std::string& buf, HttpRequest& req) {
             }
             while (buf.size() < csz + 2) {
                 ssize_t r = ::recv(fd, tmp, sizeof(tmp), 0);
-                if (r <= 0) return false;
+                if (r <= 0) return HttpReadStatus::CLOSED;
                 buf.append(tmp, (size_t)r);
             }
             req.body.append(buf, 0, csz);
             buf.erase(0, csz + 2);
         }
     } else if (content_length > 0) {
+        req.body.reserve(content_length);
         while (buf.size() < content_length) {
             ssize_t r = ::recv(fd, tmp, sizeof(tmp), 0);
-            if (r <= 0) return false;
+            if (r <= 0) return HttpReadStatus::CLOSED;
             buf.append(tmp, (size_t)r);
         }
         req.body.assign(buf, 0, content_length);
         buf.erase(0, content_length);
     }
-    return true;
+    return HttpReadStatus::OK;
 }
 
 static std::string make_health_json(ServerCtx* sc, bool include_status) {
@@ -1250,27 +1379,101 @@ static std::string make_health_json(ServerCtx* sc, bool include_status) {
     uint64_t emit = sc->worker->st_emitted.load(std::memory_order_relaxed);
     double mean_em = cyc ? ((double)emit / (double)cyc) : 0.0;
     double acc_pct = prop ? (100.0 * (double)acc / (double)prop) : 0.0;
-    char buf[512];
+    bool mm_up = sc->mm_client && sc->mm_client->is_running();
+    char buf[768];
     if (include_status) {
         snprintf(buf, sizeof(buf),
             "{\"status\":\"ok\",\"engine\":\"gemma4-31b-metal\",\"slots\":%u,"
+            "\"max_ctx\":%u,\"fa_pool_tokens\":%u,\"vision_sidecar_running\":%s,"
             "\"dflash2\":{\"cycles\":%llu,\"proposed\":%llu,\"accepted\":%llu,\"emitted\":%llu,"
             "\"mean_emit\":%.3f,\"accept_pct\":%.2f}}",
-            sc->worker->max_slots,
+            sc->worker->max_slots, sc->eng->max_ctx(), sc->eng->fa_pool_tokens(),
+            mm_up ? "true" : "false",
             (unsigned long long)cyc, (unsigned long long)prop,
             (unsigned long long)acc, (unsigned long long)emit,
             mean_em, acc_pct);
     } else {
         snprintf(buf, sizeof(buf),
             "{\"engine\":\"gemma4-31b-metal\",\"slots\":%u,"
+            "\"max_ctx\":%u,\"fa_pool_tokens\":%u,\"vision_sidecar_running\":%s,"
             "\"dflash2\":{\"cycles\":%llu,\"proposed\":%llu,\"accepted\":%llu,\"emitted\":%llu,"
             "\"mean_emit\":%.3f,\"accept_pct\":%.2f}}",
-            sc->worker->max_slots,
+            sc->worker->max_slots, sc->eng->max_ctx(), sc->eng->fa_pool_tokens(),
+            mm_up ? "true" : "false",
             (unsigned long long)cyc, (unsigned long long)prop,
             (unsigned long long)acc, (unsigned long long)emit,
             mean_em, acc_pct);
     }
     return std::string(buf);
+}
+
+static bool parse_chat_or_mm(
+    ServerCtx* sc, const std::string& body, const char* tok_endpoint, const char* mm_endpoint,
+    ParsedPrompt& pp, bool& is_mm, MMPrefillInput& mm_out
+) {
+    is_mm = false;
+    if (sc->mm_client && mm_sidecar::has_multimodal_content(body)) {
+        auto mmr = sc->mm_client->encode_raw_request(body, mm_endpoint);
+        if (!mmr.ok) {
+            pp.ok = false;
+            pp.error = mmr.error.empty() ? "multimodal encoder error" : mmr.error;
+            return false;
+        }
+        pp.ids          = std::move(mmr.input_ids);
+        pp.in_thinking  = mmr.parsed.in_thinking;
+        pp.stream       = mmr.parsed.stream;
+        pp.max_tokens   = std::max(1, mmr.parsed.max_tokens);
+        pp.temperature  = mmr.parsed.temperature;
+        pp.top_p        = mmr.parsed.top_p;
+        pp.top_k        = mmr.parsed.top_k;
+        pp.req_model    = std::move(mmr.parsed.model);
+        pp.stop_strings = std::move(mmr.parsed.stop_strings);
+        if (mmr.parsed.has_seed) {
+            pp.seed = mmr.parsed.seed;
+        } else {
+            pp.seed = (pp.temperature > 1e-6f)
+                ? ((uint64_t)std::chrono::high_resolution_clock::now().time_since_epoch().count() & 0xFFFFFFFFFFFFull)
+                : 42ull;
+        }
+        if (mmr.num_mm_tokens > 0u) {
+            is_mm = true;
+            mm_out.mm_positions      = std::move(mmr.mm_positions);
+            mm_out.mm_embeds_bf16    = std::move(mmr.mm_embeds_bf16);
+            mm_out.hidden_size       = mmr.hidden_size;
+            mm_out.embeds_post_scale = mmr.embeds_post_scale;
+            mm_out.bidir_spans.clear();
+            mm_out.bidir_spans.reserve(mmr.bidir_spans.size());
+            for (const auto& sp : mmr.bidir_spans) {
+                mm_out.bidir_spans.emplace_back(sp.start, sp.end);
+            }
+        }
+        pp.ok = !pp.ids.empty();
+        if (!pp.ok) pp.error = "empty multimodal prompt";
+        return pp.ok;
+    }
+    pp = sc->tok_client->parse_and_tokenize(body, tok_endpoint);
+    return pp.ok;
+}
+
+static bool validate_prompt_and_clamp(int fd, ServerCtx* sc, const HttpRequest& req, ParsedPrompt& pp, bool& sent_resp_ok) {
+    uint32_t max_ctx = sc->eng->max_ctx();
+    if (pp.ids.empty()) {
+        sent_resp_ok = send_http_json(fd, 400, "Bad Request",
+            "{\"error\":{\"message\":\"Empty prompt after tokenization\",\"type\":\"invalid_request_error\"}}",
+            req.keep_alive);
+        return false;
+    }
+    if (pp.ids.size() >= max_ctx) {
+        char ebuf[256];
+        snprintf(ebuf, sizeof(ebuf),
+            "{\"error\":{\"message\":\"Prompt length (%zu tokens) exceeds maximum context length (%u tokens)\",\"type\":\"invalid_request_error\"}}",
+            pp.ids.size(), max_ctx);
+        sent_resp_ok = send_http_json(fd, 400, "Bad Request", std::string(ebuf), req.keep_alive);
+        return false;
+    }
+    int max_avail = (int)(max_ctx - (uint32_t)pp.ids.size());
+    if (pp.max_tokens > max_avail) pp.max_tokens = std::max(1, max_avail);
+    return true;
 }
 
 static std::string make_models_json(ServerCtx* sc) {
@@ -1290,12 +1493,19 @@ static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req) {
     std::shared_ptr<GenRequest> greq;
     {
         NativeEngineWorker::TokGuard tg(sc->worker);
-        pp = sc->tok_client->parse_and_tokenize(req.body, "openai");
-        if (!pp.ok) {
-            return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
+        bool is_mm = false;
+        MMPrefillInput mm_in;
+        if (!parse_chat_or_mm(sc, req.body, "openai", "/v1/chat/completions", pp, is_mm, mm_in)) {
+            return send_http_json(fd, 400, "Bad Request",
+                "{\"error\":{\"message\":\"" + json_escape(pp.error) + "\",\"type\":\"invalid_request_error\"}}",
+                req.keep_alive);
         }
+        bool sent_ok = false;
+        if (!validate_prompt_and_clamp(fd, sc, req, pp, sent_ok)) return sent_ok;
         greq = std::make_shared<GenRequest>();
         greq->prompt_ids = std::move(pp.ids);
+        greq->is_multimodal = is_mm;
+        if (is_mm) greq->mm = std::move(mm_in);
         greq->max_tokens = pp.max_tokens;
         greq->temperature = pp.temperature;
         greq->top_p = pp.top_p;
@@ -1319,7 +1529,11 @@ static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req) {
         if (!send_sse_headers(fd, req.keep_alive)) { greq->cancelled.store(true); return false; }
         bool first_delta = true;
         StreamEvent ev;
-        while (greq->pop_event(ev)) {
+        while (true) {
+            if (!greq->pop_event_for(ev, 15000)) {
+                if (!send_chunk(fd, ": keepalive\n\n")) { greq->cancelled.store(true); return false; }
+                continue;
+            }
             pt = ev.prompt_tokens; ct = ev.cached_tokens; gt = ev.gen_tokens;
             if (ev.type == StreamEvent::TOKENS) {
                 std::string sse_batch;
@@ -1485,8 +1699,12 @@ static bool handle_openai_completions(int fd, ServerCtx* sc, const HttpRequest& 
         NativeEngineWorker::TokGuard tg(sc->worker);
         pp = sc->tok_client->parse_and_tokenize(req.body, "completions");
         if (!pp.ok) {
-            return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
+            return send_http_json(fd, 400, "Bad Request",
+                "{\"error\":{\"message\":\"" + json_escape(pp.error) + "\",\"type\":\"invalid_request_error\"}}",
+                req.keep_alive);
         }
+        bool sent_ok = false;
+        if (!validate_prompt_and_clamp(fd, sc, req, pp, sent_ok)) return sent_ok;
         greq = std::make_shared<GenRequest>();
         greq->prompt_ids = std::move(pp.ids);
         greq->max_tokens = pp.max_tokens;
@@ -1510,7 +1728,11 @@ static bool handle_openai_completions(int fd, ServerCtx* sc, const HttpRequest& 
     if (pp.stream) {
         if (!send_sse_headers(fd, req.keep_alive)) { greq->cancelled.store(true); return false; }
         StreamEvent ev;
-        while (greq->pop_event(ev)) {
+        while (true) {
+            if (!greq->pop_event_for(ev, 15000)) {
+                if (!send_chunk(fd, ": keepalive\n\n")) { greq->cancelled.store(true); return false; }
+                continue;
+            }
             pt = ev.prompt_tokens; ct = ev.cached_tokens; gt = ev.gen_tokens;
             if (ev.type == StreamEvent::TOKENS) {
                 std::string delta;
@@ -1609,14 +1831,23 @@ static bool handle_openai_completions(int fd, ServerCtx* sc, const HttpRequest& 
 static bool handle_anthropic_messages(int fd, ServerCtx* sc, const HttpRequest& req) {
     ParsedPrompt pp;
     std::shared_ptr<GenRequest> greq;
+    uint32_t init_pt = 0;
     {
         NativeEngineWorker::TokGuard tg(sc->worker);
-        pp = sc->tok_client->parse_and_tokenize(req.body, "anthropic");
-        if (!pp.ok) {
-            return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
+        bool is_mm = false;
+        MMPrefillInput mm_in;
+        if (!parse_chat_or_mm(sc, req.body, "anthropic", "/v1/messages", pp, is_mm, mm_in)) {
+            return send_http_json(fd, 400, "Bad Request",
+                "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"" + json_escape(pp.error) + "\"}}",
+                req.keep_alive);
         }
+        bool sent_ok = false;
+        if (!validate_prompt_and_clamp(fd, sc, req, pp, sent_ok)) return sent_ok;
+        init_pt = (uint32_t)pp.ids.size();
         greq = std::make_shared<GenRequest>();
         greq->prompt_ids = std::move(pp.ids);
+        greq->is_multimodal = is_mm;
+        if (is_mm) greq->mm = std::move(mm_in);
         greq->max_tokens = pp.max_tokens;
         greq->temperature = pp.temperature;
         greq->top_p = pp.top_p;
@@ -1637,7 +1868,7 @@ static bool handle_anthropic_messages(int fd, ServerCtx* sc, const HttpRequest& 
         if (!send_sse_headers(fd, req.keep_alive)) { greq->cancelled.store(true); return false; }
         std::string start_ev = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"" +
             msg_id + "\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" + esc_model +
-            "\",\"content\":[],\"usage\":{\"input_tokens\":" + std::to_string((uint32_t)greq->prompt_ids.size()) +
+            "\",\"content\":[],\"usage\":{\"input_tokens\":" + std::to_string(init_pt) +
             ",\"output_tokens\":0}}}\n\n";
         if (!send_chunk(fd, start_ev)) { greq->cancelled.store(true); return false; }
 
@@ -1645,7 +1876,11 @@ static bool handle_anthropic_messages(int fd, ServerCtx* sc, const HttpRequest& 
         int cur_btype = -1;
         std::string content_tail;
         StreamEvent ev;
-        while (greq->pop_event(ev)) {
+        while (true) {
+            if (!greq->pop_event_for(ev, 15000)) {
+                if (!send_chunk(fd, ": keepalive\n\n")) { greq->cancelled.store(true); return false; }
+                continue;
+            }
             pt = ev.prompt_tokens; ct = ev.cached_tokens; gt = ev.gen_tokens;
             if (ev.type == StreamEvent::TOKENS) {
                 std::string sse_batch;
@@ -1782,7 +2017,18 @@ static void handle_client(int fd, ServerCtx* sc) {
     rbuf.reserve(16384);
     while (true) {
         HttpRequest req;
-        if (!read_http_request(fd, rbuf, req)) break;
+        HttpReadStatus rs = read_http_request(fd, rbuf, req);
+        if (rs == HttpReadStatus::TOO_LARGE) {
+            send_http_json(fd, 413, "Payload Too Large",
+                "{\"error\":{\"message\":\"Request body exceeds 256 MiB limit\",\"type\":\"invalid_request_error\"}}", false);
+            break;
+        }
+        if (rs == HttpReadStatus::BAD_REQUEST) {
+            send_http_json(fd, 400, "Bad Request",
+                "{\"error\":{\"message\":\"Malformed HTTP request\",\"type\":\"invalid_request_error\"}}", false);
+            break;
+        }
+        if (rs != HttpReadStatus::OK) break;
         bool ok = false;
         if (req.method == "GET" && req.path == "/health") {
             ok = send_http_json(fd, 200, "OK", make_health_json(sc, true), req.keep_alive);
@@ -1826,7 +2072,7 @@ int main(int argc, char** argv) {
     std::string model_name   = getenv("GEMMA4_MODEL_NAME")   ? getenv("GEMMA4_MODEL_NAME")   : "gemma-4-31b-it-metal";
     std::string host         = getenv("GEMMA4_HOST")         ? getenv("GEMMA4_HOST")         : (getenv("HOST") ? getenv("HOST") : "0.0.0.0");
     int port                 = getenv("GEMMA4_PORT")         ? atoi(getenv("GEMMA4_PORT"))   : (getenv("PORT") ? atoi(getenv("PORT")) : 8113);
-    uint32_t max_ctx         = getenv("GEMMA4_MAX_CTX")      ? (uint32_t)atoi(getenv("GEMMA4_MAX_CTX")) : (getenv("MAX_CTX") ? (uint32_t)atoi(getenv("MAX_CTX")) : 32768u);
+    uint32_t max_ctx         = getenv("GEMMA4_MAX_CTX")      ? (uint32_t)atoi(getenv("GEMMA4_MAX_CTX")) : (getenv("MAX_CTX") ? (uint32_t)atoi(getenv("MAX_CTX")) : 262144u);
     uint32_t def_slots       = 8u;
     {
         char brand[128] = {};
@@ -1898,6 +2144,11 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    mm_sidecar::Config mm_cfg;
+    mm_cfg.model_dir = model_dir;
+    mm_cfg.family = "gemma4";
+    mm_sidecar::Client mm_client(mm_cfg); // Lazy: never spawns until first multimodal request!
+
     NativeEngineWorker worker;
     worker.start(&eng, slots);
 
@@ -1906,6 +2157,7 @@ int main(int argc, char** argv) {
     sc.worker = &worker;
     sc.detok = &detok;
     sc.tok_client = &tok_client;
+    sc.mm_client = &mm_client;
     sc.model_name = model_name;
 
     int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -1921,8 +2173,8 @@ int main(int argc, char** argv) {
     g_listen_fd.store(lfd);
 
     double ready_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    fprintf(stderr, "[gemma4-http] Ready on http://%s:%d in %.2fs (slots=%u, max_ctx=%u, mode=%s, df=%d, solo=%d)\n",
-            host.c_str(), port, ready_s, worker.max_slots, max_ctx, draft_mode.c_str(),
+    fprintf(stderr, "[gemma4-http] Ready on http://%s:%d in %.2fs (slots=%u, max_ctx=%u, fa_pool_tok=%u, mode=%s, df=%d, solo=%d, vision=lazy-sidecar)\n",
+            host.c_str(), port, ready_s, worker.max_slots, eng.max_ctx(), eng.fa_pool_tokens(), draft_mode.c_str(),
             eng.dflash_enabled() ? 1 : 0, eng.solospec_ready() ? 1 : 0);
 
     while (!g_shutdown.load()) {
@@ -1937,6 +2189,7 @@ int main(int argc, char** argv) {
     }
 
     worker.shutdown();
+    mm_client.stop();
     tok_client.stop();
     return 0;
 }

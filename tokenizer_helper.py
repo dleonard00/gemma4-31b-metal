@@ -13,6 +13,8 @@ from transformers import AutoTokenizer
 TOK_CHANNEL_OPEN = 100
 TOK_CHANNEL_CLOSE = 101
 MAX_CACHE = 16
+MAX_CACHE_CHARS = 131072        # Skip caching giant >128K-char prompts to avoid Python RSS bloat
+MAX_CACHE_TOTAL_TOKENS = 262144 # Cap total cached token IDs across each LRU cache
 
 
 def main():
@@ -20,14 +22,25 @@ def main():
     tok = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=True)
     full_cache = OrderedDict()
     pref_cache = OrderedDict()
+    cache_tok_counts = {id(full_cache): 0, id(pref_cache): 0}
 
     def put_lru(cache, key, val):
+        if len(key) > MAX_CACHE_CHARS or len(val) > MAX_CACHE_TOTAL_TOKENS // 2:
+            return
+        cid = id(cache)
+        old = cache.get(key)
+        if old is not None:
+            cache_tok_counts[cid] -= len(old)
         cache[key] = val
         cache.move_to_end(key)
-        while len(cache) > MAX_CACHE:
-            cache.popitem(last=False)
+        cache_tok_counts[cid] += len(val)
+        while len(cache) > MAX_CACHE or (len(cache) > 1 and cache_tok_counts[cid] > MAX_CACHE_TOTAL_TOKENS):
+            _, evicted = cache.popitem(last=False)
+            cache_tok_counts[cid] -= len(evicted)
 
     def encode_cached(text):
+        if len(text) > MAX_CACHE_CHARS:
+            return tok.encode(text, add_special_tokens=False)
         hit = full_cache.get(text)
         if hit is not None:
             full_cache.move_to_end(text)

@@ -9,7 +9,7 @@ cd "$DIR"
 
 HOST="${GEMMA4_HOST:-${HOST:-0.0.0.0}}"
 PORT="${GEMMA4_PORT:-${PORT:-8113}}"
-MAX_CTX="${GEMMA4_MAX_CTX:-${MAX_CTX:-32768}}"
+MAX_CTX="${GEMMA4_MAX_CTX:-${MAX_CTX:-262144}}"
 MODEL_DIR="${GEMMA4_MODEL_DIR:-${MODEL_DIR:-$HOME/models/mlx-community/gemma-4-31b-it-8bit}}"
 DFLASH_DIR="${GEMMA4_DFLASH_DIR:-${DRAFT_DIR:-$HOME/models/RedHatAI/gemma-4-31B-it-speculator.dflash2}}"
 
@@ -45,7 +45,8 @@ Environment variables:
   DRAFT_DIR / GEMMA4_DFLASH_DIR  DFlash2 drafter directory (default: auto-detected)
   HOST / GEMMA4_HOST             Bind host (default: 0.0.0.0)
   PORT / GEMMA4_PORT             Bind port (default: 8113)
-  MAX_CTX / GEMMA4_MAX_CTX       Max context per slot (default: 32768)
+  MAX_CTX / GEMMA4_MAX_CTX       Max context per slot (default: 262144)
+  GEMMA4_FA_POOL_TOKENS          Elastic global FA KV token budget across all slots (default: 524288 = 40 GiB lazy, 2x262K or 16x32K)
   GEMMA4_USE_PYTHON_SERVER       Set to 1 to use legacy FastAPI server.py instead of native C++20 gemma4-http
   GEMMA4_SLOTS                   Concurrent KV slots 1..16 (auto: 16 on Ultra, 8 on Max)
   GEMMA4_C8_MAX_B                Max total verify tokens for c5..c16 bursts (auto: 64 on Ultra, 32 on Max)

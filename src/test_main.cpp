@@ -27,12 +27,14 @@ int main(int argc, char** argv) {
     bool test_solo_stub = false;
     std::string solospec_dir;
     int bench_toks = 0;
+    uint32_t max_ctx = 262144;
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--model") == 0 && i + 1 < argc) model_dir = argv[++i];
         else if (std::strcmp(argv[i], "--dflash") == 0 && i + 1 < argc) dflash_dir = argv[++i];
         else if (std::strcmp(argv[i], "--no-dflash") == 0) dflash_dir.clear();
         else if (std::strcmp(argv[i], "--metallib") == 0 && i + 1 < argc) metallib = argv[++i];
+        else if (std::strcmp(argv[i], "--max-ctx") == 0 && i + 1 < argc) max_ctx = (uint32_t)std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--debug") == 0) do_debug = true;
         else if (std::strcmp(argv[i], "--profile") == 0) do_profile = true;
         else if (std::strcmp(argv[i], "--solospec") == 0 && i + 1 < argc) solospec_dir = argv[++i];
@@ -42,7 +44,7 @@ int main(int argc, char** argv) {
     }
 
     gemma4::Gemma4Engine eng;
-    if (!eng.init(model_dir, metallib, dflash_dir, 32768, gemma4::Gemma4Engine::MAX_SLOTS, solospec_dir)) {
+    if (!eng.init(model_dir, metallib, dflash_dir, max_ctx, gemma4::Gemma4Engine::MAX_SLOTS, solospec_dir)) {
         std::fprintf(stderr, "Init failed!\n");
         return 1;
     }
